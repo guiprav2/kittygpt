@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import applyPatch from './applyPatch.js';
+import Datastore from '@seald-io/nedb';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import os from 'os';
@@ -69,6 +70,56 @@ kittyst ??= {
   metatools: {},
   logs: [],
   memory: {},
+};
+
+/* --------------------------------------------------
+ * Tool logs query helper
+ * -------------------------------------------------- */
+kittyst.queryTools = async function(name, q) {
+  if (!name || typeof name !== 'string') throw new Error('tool name must be a non-empty string');
+
+  let db = new Datastore({ inMemoryOnly: true });
+
+  // Pair tool calls with their results
+  let pending = new Map();
+  let docs = [];
+
+  for (let entry of kittyst.logs) {
+    if (!entry) continue;
+
+    if (entry.type === 'tool_call' && Array.isArray(entry.calls)) {
+      for (let c of entry.calls) {
+        if (!c || !c.call) continue;
+        if (c.name !== name) continue; // only track the requested tool
+        pending.set(c.call, { name: c.name, args: c.args, call: c.call });
+      }
+      continue;
+    }
+
+    if (entry.type === 'tool_call_result' && entry.call) {
+      let p = pending.get(entry.call);
+      if (p) {
+        docs.push({ ...p, result: entry.output });
+        pending.delete(entry.call);
+      }
+      continue;
+    }
+  }
+
+  // Insert paired docs into NeDB
+  await new Promise((resolve, reject) => {
+    if (!docs.length) return resolve();
+    db.insert(docs, err => err ? reject(err) : resolve());
+  });
+
+  // Query with provided Mongo-style query
+  let finalQuery = q ? { $and: [{ name }, q] } : { name };
+
+  let matches = await new Promise((resolve, reject) => {
+    db.find(finalQuery, (err, rows) => err ? reject(err) : resolve(rows || []));
+  });
+
+  return matches.map(x => ({ args: x.args, result: x.result }));
 };
 
 if (opts.stream && !kittyst.options.model.startsWith('oai:')) {
