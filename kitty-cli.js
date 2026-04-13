@@ -42,7 +42,7 @@ program
   .option('--dbg', 'Debug output')
   .parse(process.argv);
 
-const opts = program.opts();
+globalThis.opts = program.opts();
 const fname = program.args[0];
 
 /* --------------------------------------------------
@@ -665,10 +665,24 @@ process.on('SIGINT', () => null);
 /* --------------------------------------------------
  * REPL loop
  * -------------------------------------------------- */
-!opts.pipe && (fname ? console.log('Now working on:', fname) : console.log(`Now working ephemeral.`));
+let first = false;
+if (!opts.pipe) {
+  if (fname) {
+    console.log('Now working on:', fname);
+    let last = kittyst.logs.at(-1);
+    if (last?.role === 'assistant') {
+      console.log(`\n🤖 ASSISTANT:`, last.content.join('\n'));
+      first = true;
+    }
+    console.log();
+  } else {
+    console.log(`Now working ephemeral.`);
+  }
+}
 
 while (true) {
-  (!opts.pipe || kittyst.logs.some(x => x.role === 'user')) && console.log();
+  (!opts.pipe || kittyst.logs.some(x => x.role === 'user')) && !first && console.log();
+  first = false;
   const text = await prompt.ask();
   if (text == null) break;
   if (!text) continue;

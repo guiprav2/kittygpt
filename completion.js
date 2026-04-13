@@ -569,7 +569,13 @@ async function completion(logs, opt = {}) {
       // Build tool list dynamically
       let toolDefs = Object.entries(
         typeof opt.tools === 'function' ? opt.tools() : opt.tools || {}
-      ).map(([name, spec]) => ({
+      ).flatMap(([name, spec]) => {
+        if (typeof spec === 'function') {
+          spec = spec();
+          if (!spec) return [];
+        }
+        return [[name, spec]];
+      }).map(([name, spec]) => ({
         type: 'function',
         name,
         parameters: {},
@@ -662,7 +668,9 @@ async function completion(logs, opt = {}) {
               } else if (toolset?.[defmt0.name]?.meta) {
                 output = await opt.metainvoke?.(defmt0.name, defmt0.args);
               } else {
-                output = await toolset?.[defmt0.name]?.handler?.(defmt0.args);
+                let tool = toolset?.[defmt0.name];
+                if (typeof tool === 'function') tool = tool();
+                output = await tool?.handler?.(defmt0.args);
               }
             } catch (err) {
               output = { success: false, error: err.toString() };
@@ -728,7 +736,9 @@ async function completion(logs, opt = {}) {
               } else if (toolset?.[call.name]?.meta) {
                 output = await opt.metainvoke?.(call.name, call.args);
               } else {
-                output = await toolset?.[call.name]?.handler?.(call.args);
+                let tool = toolset?.[call.name];
+                if (typeof tool === 'function') tool = tool();
+                output = await tool?.handler?.(call.args);
               }
             } catch (err) {
               output = { success: false, error: err.toString() };
@@ -881,7 +891,7 @@ async function completion(logs, opt = {}) {
 }
 
 completion.defaultEndpoint = '/completion';
-completion.defaultModel = 'oai:gpt-5';
+completion.defaultModel = 'oai:gpt-5.2';
 completion.defaultLogger = logs => {
   let last = logs.at(-1);
   let preview =
