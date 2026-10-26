@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 import applyPatch from './applyPatch.js';
-import Datastore from '@seald-io/nedb';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import os from 'os';
 import path from 'path';
-import readline from 'readline';
 import { Command } from 'commander';
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'fs';
+import { createImageTools } from './image_tools.js';
 import { spawn, spawnSync } from 'child_process';
 import { stdin as input, stdout as output } from 'process';
+import Threads from './stream-threads.js';
+import KittyReadline from './kitty-readline.js';
 
 const env = path.join(os.homedir(), '.kittygpt', '.env');
 if (!existsSync(env)) { console.error(`Missing ${env}`); process.exit(1) }
@@ -26,6 +27,7 @@ program
   .description('KittyGPT interactive CLI')
   .argument('[state]', 'JSON file to load/save conversation state')
   .option('--model <model>', 'Model specifier (oai:*, oail:*, xai:*)')
+  .option('--image-model <model>', 'Image tool model (oai:*, oail:*, xai:*). Defaults to the chat model')
   .option('--reasoning <level>', 'Reasoning effort: low | medium | high')
   .option('--instructions <file>', 'Path to instructions file')
   .option('--vanilla', 'Disable built-in instructions')
@@ -39,12 +41,72 @@ program
   .option('--no-automedia', 'Disable automatic media URL expansion')
   .option('--no-stream', 'Disables streaming')
   .option('--no-plan', 'Disable planning tool')
+  .option('--no-subagents', 'Disable subagent support')
+  .option('--no-images', 'Disable image_analyze and image_edit tools')
   .option('--pipe', 'Enables shell piping mode')
   .option('--dbg', 'Debug output')
   .parse(process.argv);
 
-globalThis.opts = program.opts();
+const opts = program.opts();
 const fname = program.args[0];
+
+/* Live REPL + agent rows share the terminal without clobbering each other.
+ * Layout while a reply streams:
+ *   agent response…     ← opened above the active REPL
+ *   > typeahead…        ← fresh prompt thread after each submit
+ */
+let useThreads = !opts.pipe && !process.env.KITTY_ONESHOT && output.isTTY && input.isTTY;
+// Blank line between agent text and the live `>` row (and after commit into scrollback).
+let threads = useThreads ? new Threads(output, { separator: '\n\n' }) : null;
+// Gates Threads + status-line reports. Later: also false for non-TTY redirects.
+let interactive = !!threads;
+let currentRepl = null;
+let replOut = output;
+let activePrompter = null;
+/** Turn-scoped status reporter; tools() handlers call this. */
+let activeReport = () => {};
+let STATUS_MAX = 64;
+
+/** `Running: cmd ...` — fixed trailing ellipsis; trim cmd so total ≤ STATUS_MAX. */
+function formatShellRunning(cmdline) {
+  let prefix = 'Running: ';
+  let suffix = ' ...';
+  let budget = STATUS_MAX - prefix.length - suffix.length;
+  let cmd = String(cmdline ?? '');
+  if (cmd.length > budget) cmd = cmd.slice(0, Math.max(0, budget));
+  return prefix + cmd + suffix;
+}
+
+/** `Ran: cmd (exit N)` — ellipsis only if cmd itself was truncated. */
+function formatShellRan(cmdline, exitCode) {
+  let prefix = 'Ran: ';
+  let suffix = ` (exit ${exitCode})`;
+  let budget = STATUS_MAX - prefix.length - suffix.length;
+  let cmd = String(cmdline ?? '');
+  if (cmd.length > budget) {
+    let ell = '\u2026';
+    cmd = cmd.slice(0, Math.max(0, budget - ell.length)) + ell;
+  }
+  return prefix + cmd + suffix;
+}
+
+if (threads) {
+  currentRepl = threads.open({ line: true });
+  replOut = currentRepl;
+}
+
+/** After a submit, drop the old (empty) prompt row and open a fresh REPL thread at the bottom. */
+function rotateRepl() {
+  if (!threads) return;
+  if (currentRepl) {
+    let prev = threads.resolve(currentRepl);
+    if (prev?.text) threads.commit(currentRepl);
+    try { currentRepl.end(); } catch { /* already ended */ }
+  }
+  currentRepl = threads.open({ line: true });
+  replOut = currentRepl;
+  activePrompter?.setOutput?.(currentRepl);
+}
 
 /* --------------------------------------------------
  * Load / initialize state
@@ -60,7 +122,7 @@ if (fname) {
 
 kittyst ??= {
   options: {
-    model: opts.model || 'oai:gpt-5.1-codex',
+    model: opts.model || 'oai:gpt-6-luna',
     cid: crypto.randomUUID(),
     instructions: null,
     reasoning: opts.reasoning
@@ -72,60 +134,8 @@ kittyst ??= {
   memory: {},
 };
 
-/* --------------------------------------------------
- * Tool logs query helper
- * -------------------------------------------------- */
-kittyst.queryTools = async function(name, q) {
-  if (!name || typeof name !== 'string') throw new Error('tool name must be a non-empty string');
-
-  let db = new Datastore({ inMemoryOnly: true });
-
-  // Pair tool calls with their results
-  let pending = new Map();
-  let docs = [];
-
-  for (let entry of kittyst.logs) {
-    if (!entry) continue;
-
-    if (entry.type === 'tool_call' && Array.isArray(entry.calls)) {
-      for (let c of entry.calls) {
-        if (!c || !c.call) continue;
-        if (c.name !== name) continue; // only track the requested tool
-        pending.set(c.call, { name: c.name, args: c.args, call: c.call });
-      }
-      continue;
-    }
-
-    if (entry.type === 'tool_call_result' && entry.call) {
-      let p = pending.get(entry.call);
-      if (p) {
-        docs.push({ ...p, result: entry.output });
-        pending.delete(entry.call);
-      }
-      continue;
-    }
-  }
-
-  // Insert paired docs into NeDB
-  await new Promise((resolve, reject) => {
-    if (!docs.length) return resolve();
-    db.insert(docs, err => err ? reject(err) : resolve());
-  });
-
-  // Query with provided Mongo-style query
-  let finalQuery = q ? { $and: [{ name }, q] } : { name };
-
-  let matches = await new Promise((resolve, reject) => {
-    db.find(finalQuery, (err, rows) => err ? reject(err) : resolve(rows || []));
-  });
-
-  return matches.map(x => ({ args: x.args, result: x.result }));
-};
-
-if (opts.stream && !kittyst.options.model.startsWith('oai:')) {
-  console.error(`Legacy OpenAI and xAI models don't support streaming with tools.`);
-  process.exit(1);
-}
+if (opts.stream && kittyst.options.model.startsWith('oail:'))
+  console.warn(`oail doesn't support streaming with tools; will downgrade automatically.`);
 
 /* --------------------------------------------------
  * Apply CLI overrides
@@ -489,6 +499,10 @@ You can invoke apply_patch like:
 shell {"command":["apply_patch","*** Begin Patch\\n*** Add File: hello.txt\\n+Hello, world!\\n*** End Patch\\n"]}
 \`\`\``;
 
+if (!opts.vanilla && opts.images !== false) {
+  kittyst.options.instructions += '\n- Call image_analyze to answer a question about an image and image_edit to change an image. Image tools use the chat model unless --image-model overrides it. Image arguments accept data URIs, relative, or absolute paths. image_edit returns a data URI. Pass output as a relative or absolute path to write the edited image and get that absolute path back. Pass aspect_ratio to set 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 2:1, 1:2, 19.5:9, 9:19.5, 20:9, 9:20, 21:9, 5:2, or auto; omit it to keep the source ratio.\n';
+}
+
 if (opts.instructions) {
   kittyst.options.instructions += '\n\n' + readFileSync(opts.instructions, 'utf8');
   !kittyst.options.model.startsWith('oai:') && kittyst.logs.unshift({ role: 'system', content: kittyst.options.instructions, instructions: true });
@@ -525,6 +539,7 @@ if (opts.manager) {
  * -------------------------------------------------- */
 function tools() {
   const t = { ...kittyst.metatools, ...modtools };
+  if (opts.images) Object.assign(t, createImageTools({ cli: true, model: () => kittyst.options.model, imageModel: opts.imageModel }));
 
   /* ---------- shell tool ---------- */
   if (opts.shell) {
@@ -541,7 +556,8 @@ function tools() {
         additionalProperties: false,
       },
       handler: async ({ command }) => {
-        opts.dbg && !opts.pipe && command[0] !== 'apply_patch' && console.log('shell:', command);
+        let cmdline = Array.isArray(command) ? command.join(' ') : String(command);
+        activeReport(formatShellRunning(cmdline));
 
         let chunks = [];
         let exitCode = 0;
@@ -560,8 +576,13 @@ function tools() {
             spawnSync(process.env.EDITOR || 'vim', [tmp], { stdio: 'inherit' });
             let patched = readFileSync(tmp, 'utf8');
             unlinkSync(tmp);
-            if (!patched.trim()) return { success: false, error: `user rejected patch, ask what to do differently` };
-            return applyPatch(patched);
+            if (!patched.trim()) {
+              activeReport(formatShellRan(cmdline, 1));
+              return { success: false, error: `user rejected patch, ask what to do differently` };
+            }
+            let patchedResult = applyPatch(patched);
+            activeReport(formatShellRan(cmdline, 0));
+            return patchedResult;
           }
 
           await new Promise(resolve => {
@@ -581,9 +602,11 @@ function tools() {
             });
           });
         } catch (err) {
-          console.error(err);
+          exitCode = 1;
           chunks.push(String(err));
         }
+
+        activeReport(formatShellRan(cmdline, exitCode));
 
         let out = chunks.join('');
         return out.length > 1024 * 128
@@ -616,11 +639,14 @@ function tools() {
         required: ['plan'],
       },
       handler: ({ plan }) => {
-        if (!plan.length) { console.log(`Plan updated: [Empty]`); return `Plan updated` }
-        console.log(
-          `\nPlan updated:\n` +
-            plan.map((x, i) => `- ${i + 1}. ${x.step} [${x.status}]`).join('\n')
-        );
+        // Interactive status line skips update_plan; non-interactive still prints the plan.
+        if (!interactive) {
+          if (!plan.length) { console.log(`Plan updated: [Empty]`); return `Plan updated` }
+          console.log(
+            `\nPlan updated:\n` +
+              plan.map((x, i) => `- ${i + 1}. ${x.step} [${x.status}]`).join('\n')
+          );
+        }
         return 'Plan updated';
       },
     };
@@ -630,114 +656,182 @@ function tools() {
 }
 
 /* --------------------------------------------------
- * Input helper
+ * Input helper (kitty-readline — thread-agnostic editor)
  * -------------------------------------------------- */
-function prompter({ prompt = '> ', pipe = false } = {}) {
-  const rl = readline.createInterface({
+function prompter({ prompt = '> ', pipe = false, output: rlOutput = output } = {}) {
+  let rl = new KittyReadline({
     input,
-    output,
+    output: rlOutput,
+    prompt,
     terminal: !pipe,
   });
-
   let abortController = null;
-  let justAborted = false;
   let busy = false;
   let resolveLine = null;
+  let queued = [];
+  let pipeDone = false;
+  /** Set on Ctrl-D / close — ask() returns null and the REPL loop exits. */
+  let quitting = false;
+  /** When set, lines typed during a busy turn inject into the agent loop instead of queueing. */
+  let busyLineHandler = null;
+  /** Runs before the submitted REPL line is pinned — seal agent text above the prompt. */
+  let busyBeforeLineHandler = null;
+  /** Sync UI teardown on Ctrl-C so the crystal status row does not dangle. */
+  let busyAbortHandler = null;
+  /** Busy Ctrl-D: tear down overlay without restoring a prompt, then quit. */
+  let busyQuitHandler = null;
 
-  rl.setPrompt(prompt);
-
-  rl.on('line', line => {
-    const r = resolveLine;
-    resolveLine = null;
-    r?.(line.trim());
+  rl.on('beforeLine', () => {
+    if (busy && busyBeforeLineHandler) busyBeforeLineHandler();
   });
 
-  rl.on('SIGINT', () => {
-    // Abort running completion
+  rl.on('line', line => {
+    let trimmed = line.trim();
+    let r = resolveLine;
+    resolveLine = null;
+    if (r) r(trimmed);
+    else if (busy && busyLineHandler) busyLineHandler(trimmed);
+    else if (busy) queued.push(trimmed);
+  });
+
+  let beginQuit = () => {
+    if (quitting) return;
+    quitting = true;
+    pipeDone = true;
     if (busy) {
+      busyQuitHandler?.();
       abortController?.abort();
       abortController = null;
       busy = false;
-      output.write('\n');
+    }
+    let r = resolveLine;
+    resolveLine = null;
+    r?.(null);
+  };
+
+  rl.on('EOF', beginQuit);
+  rl.on('close', beginQuit);
+
+  let handleSigint = () => {
+    if (busy) {
+      // Tear down Threads overlay before any raw writes — a bare `\n` leaves a dangling crystal.
+      busyAbortHandler?.();
+      abortController?.abort();
+      abortController = null;
+      busy = false;
+      if (!interactive) output.write('\n');
       return;
     }
 
-    // Clear current input
+    // Idle with typed text: clear the buffer.
     if (rl.line.length) {
-      rl.clearLine(0);
+      rl.clearLine();
       rl.prompt();
       return;
     }
 
-    // Signal exit to loop
-    const r = resolveLine;
-    resolveLine = null;
-    r?.(null);
-  });
+    // Idle empty prompt: swallow ^C (erase cooked-mode echo) and stay put.
+    if (!pipe) {
+      try { output.write('\r\x1b[2K'); } catch { /* ignore */ }
+      rl.prompt();
+    }
+  };
+
+  rl.on('SIGINT', handleSigint);
 
   return {
+    setOutput(next) {
+      rl.output = next;
+    },
+
+    handleSigint,
+
     ask() {
+      if (quitting || rl.closed) return Promise.resolve(null);
+
       if (pipe) {
-        return (async () => {
-          const { value, done } =
-            await rl[Symbol.asyncIterator]().next();
-          return done ? null : String(value).trim();
-        })();
+        if (queued.length) return Promise.resolve(queued.shift());
+        if (pipeDone) return Promise.resolve(null);
+        return new Promise(resolve => {
+          resolveLine = resolve;
+        });
       }
 
+      if (queued.length) return Promise.resolve(queued.shift());
+
       return new Promise(resolve => {
-        justAborted = false;
         resolveLine = resolve;
         rl.prompt();
       });
     },
 
+    /** Show the prompt on the current REPL thread (e.g. for typeahead during a reply). */
+    showPrompt() {
+      if (!pipe) rl.prompt();
+    },
+
+    clearInput() {
+      rl.clearLine();
+    },
+
+    /** Prefill the input buffer (e.g. restore a quiet-aborted Waiting prompt). */
+    setInput(text) {
+      rl.line = String(text ?? '');
+      rl.cursor = rl.line.length;
+      if (!pipe) rl.prompt();
+    },
+
     startCompletion() {
       abortController = new AbortController();
       busy = true;
+      rl.eofAlways = true;
       return abortController;
     },
 
     endCompletion() {
       abortController = null;
       busy = false;
+      rl.eofAlways = false;
+      busyLineHandler = null;
+      busyBeforeLineHandler = null;
+      busyAbortHandler = null;
+      busyQuitHandler = null;
+    },
+
+    /** Seal live agent/status before a mid-loop prompt is pinned to scrollback. */
+    setBusyBeforeLineHandler(fn) {
+      busyBeforeLineHandler = typeof fn === 'function' ? fn : null;
+    },
+
+    /** Receive prompts submitted while a completion is in flight (mid-agent loop). */
+    setBusyLineHandler(fn) {
+      busyLineHandler = typeof fn === 'function' ? fn : null;
+    },
+
+    /** Immediate overlay cleanup when the user aborts a busy turn (Ctrl-C). */
+    setBusyAbortHandler(fn) {
+      busyAbortHandler = typeof fn === 'function' ? fn : null;
+    },
+
+    /** Busy Ctrl-D: abort turn and quit (no prompt restore). */
+    setBusyQuitHandler(fn) {
+      busyQuitHandler = typeof fn === 'function' ? fn : null;
+    },
+
+    get quitting() {
+      return quitting;
     },
 
     close() {
-      resolveLine?.();
-      rl.close();
+      quitting = true;
+      resolveLine?.(null);
+      resolveLine = null;
+      if (!rl.closed) rl.close();
     },
   };
 }
 
-let prompt = prompter({ prompt: '> ', pipe: opts.pipe ?? !process.stdin.isTTY });
-process.on('SIGINT', () => null);
-
-/* --------------------------------------------------
- * REPL loop
- * -------------------------------------------------- */
-let first = false;
-if (!opts.pipe) {
-  if (fname) {
-    console.log('Now working on:', fname);
-    let last = kittyst.logs.at(-1);
-    if (last?.role === 'assistant') {
-      console.log(`\n🤖 ASSISTANT:`, last.content.join('\n'));
-      first = true;
-    }
-    console.log();
-  } else {
-    console.log(`Now working ephemeral.`);
-  }
-}
-
-while (true) {
-  (!opts.pipe || kittyst.logs.some(x => x.role === 'user')) && !first && console.log();
-  first = false;
-  const text = await prompt.ask();
-  if (text == null) break;
-  if (!text) continue;
-
+async function runTurn(text, ctrl) {
   if (opts.agentsmd) {
     try {
       let agentsmd = readFileSync('AGENTS.md', { encoding: 'utf8' });
@@ -752,35 +846,385 @@ while (true) {
   }
 
   kittyst.logs.push({ role: 'user', content: text });
-  let ac = prompt.startCompletion();
+  let ac = ctrl.startCompletion();
+
+  // Fresh typeahead row under the status/reply (user prompt already committed on Enter).
+  if (threads) {
+    rotateRepl();
+    ctrl.showPrompt?.();
+  }
+
+  // Pulsing crystal (Grok Build diamonds: ◆ ◈ ◇)
+  let crystalFrames = ['\u25C6', '\u25C8', '\u25C7', '\u25C8'];
+  let thinkingStream = null;
+  let thinkingTimer = null;
+  let thinkingFrame = 0;
+  let thinkingPhase = 'waiting'; // waiting → thinking → done
+  let thinkingStartedAt = Date.now();
+  let reportLabel = null;
+  let reportAt = 0;
+  let REPORT_TTL_MS = 3500;
+  // Parallel tools enqueue; paintThinking pumps one flash every REPORT_HOLD_MS.
+  let REPORT_HOLD_MS = 400;
+  let reportQueue = [];
+  let toolBatchActive = false;
+  let injectQueue = [];
+  let acceptDeltas = true;
+  let textEmitted = false;
+  let uiStreamedText = false;
+  let aborted = false;
+  let formatThoughtDuration = ms => {
+    let totalSec = Math.max(0, Math.round(ms / 1000));
+    let m = Math.floor(totalSec / 60);
+    let s = totalSec % 60;
+    if (m <= 0) return `Thought for ${s}s`;
+    if (s <= 0) return `Thought for ${m}m`;
+    return `Thought for ${m}m ${s}s`;
+  };
+  let truncateReport = msg => {
+    let t = String(msg ?? '').replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    if (t.length <= STATUS_MAX) return t;
+    return t.slice(0, STATUS_MAX - 1) + '\u2026';
+  };
+  let takeNextReport = () => {
+    if (!reportQueue.length) return false;
+    reportLabel = reportQueue.shift();
+    reportAt = Date.now();
+    return true;
+  };
+  let paintThinking = () => {
+    if (!thinkingStream || !threads.resolve(thinkingStream)) return;
+    let frame = crystalFrames[thinkingFrame++ % crystalFrames.length];
+    // Advance the queue when the current flash has been up long enough.
+    if (reportQueue.length && (!reportLabel || Date.now() - reportAt >= REPORT_HOLD_MS)) {
+      takeNextReport();
+    } else if (
+      reportLabel &&
+      !toolBatchActive &&
+      !reportQueue.length &&
+      Date.now() - reportAt >= REPORT_TTL_MS
+    ) {
+      // Hold the last tool flash until the whole batch resolves; only then TTL → Thinking.
+      reportLabel = null;
+    }
+    let label = reportLabel
+      || (thinkingPhase === 'waiting' ? 'Waiting for response...'
+        : thinkingPhase === 'responding' ? 'Responding...'
+        : 'Thinking...');
+    threads.setText(thinkingStream, `${frame} ${label}`);
+  };
+  let markThinking = () => {
+    if (thinkingPhase !== 'waiting') return;
+    thinkingPhase = 'thinking';
+    paintThinking();
+  };
+  let markResponding = () => {
+    if (thinkingPhase === 'responding' || thinkingPhase === 'done') return;
+    thinkingPhase = 'responding';
+    paintThinking();
+  };
+  let clearReport = () => {
+    reportQueue.length = 0;
+    reportLabel = null;
+    reportAt = 0;
+  };
+  let report = msg => {
+    let label = truncateReport(msg);
+    if (!label) return;
+    if (interactive) {
+      if (thinkingPhase === 'waiting') thinkingPhase = 'thinking';
+      reportQueue.push(label);
+      // First / overdue flash paints immediately so fast tools still show status.
+      if (!reportLabel || Date.now() - reportAt >= REPORT_HOLD_MS) takeNextReport();
+      paintThinking();
+      return;
+    }
+    if (opts.dbg && !opts.pipe) console.log(label);
+  };
+  /** Wait until queued status flashes have been shown (before the next HTTP roundtrip). */
+  let flushReports = async () => {
+    if (!interactive) return;
+    while (reportQueue.length || (reportLabel && Date.now() - reportAt < REPORT_HOLD_MS)) {
+      paintThinking();
+      await new Promise(r => setTimeout(r, 50));
+      if (!thinkingStream || !threads.resolve(thinkingStream)) return;
+    }
+  };
+  activeReport = report;
+  let startThinking = () => {
+    if (!threads || thinkingStream) return;
+    thinkingPhase = 'waiting';
+    thinkingStartedAt = Date.now();
+    thinkingFrame = 0;
+    clearReport();
+    // Sit below the response and above the REPL: [agent?, thinking, repl]
+    thinkingStream = threads.open({ before: currentRepl });
+    paintThinking();
+    thinkingTimer = setInterval(paintThinking, 280);
+  };
+  /** Drop the live status row without pinning "Thought for …". */
+  let clearThinking = () => {
+    clearReport();
+    if (thinkingTimer) {
+      clearInterval(thinkingTimer);
+      thinkingTimer = null;
+    }
+    if (!thinkingStream) return;
+    if (threads.resolve(thinkingStream)) {
+      try { thinkingStream.end(); } catch { /* already ended */ }
+    }
+    thinkingStream = null;
+  };
+  let stopThinking = () => {
+    // End-of-turn always wins over the report TTL.
+    clearReport();
+    if (thinkingTimer) {
+      clearInterval(thinkingTimer);
+      thinkingTimer = null;
+    }
+    if (!thinkingStream) return;
+    let resolved = threads.resolve(thinkingStream);
+    if (resolved) {
+      // Final status stays in scrollback under the reply, then the live row goes away.
+      let msg = `\u25C6 ${formatThoughtDuration(Date.now() - thinkingStartedAt)}`;
+      threads.setText(thinkingStream, msg);
+      threads.commit(thinkingStream);
+    } else {
+      try { thinkingStream.end(); } catch { /* already ended */ }
+    }
+    thinkingStream = null;
+    thinkingPhase = 'done';
+  };
+  /** Ctrl-C: pin `◆ Aborted` where the status line was (not a stray `>`). */
+  let abortThinking = () => {
+    clearReport();
+    if (thinkingTimer) {
+      clearInterval(thinkingTimer);
+      thinkingTimer = null;
+    }
+    if (!thinkingStream) return;
+    let resolved = threads.resolve(thinkingStream);
+    if (resolved) {
+      threads.setText(thinkingStream, `\u25C6 Aborted`);
+      threads.commit(thinkingStream);
+    } else {
+      try { thinkingStream.end(); } catch { /* already ended */ }
+    }
+    thinkingStream = null;
+    thinkingPhase = 'done';
+  };
+
+  // Layout while live: [reasoning…, agent?, status, repl]
+  let reasoningStream = null;
+  let ensureReasoning = () => {
+    if (!threads) return null;
+    if (!reasoningStream) {
+      reasoningStream = threads.open({
+        commitOnEnd: true,
+        before: thinkingStream || currentRepl,
+      });
+    }
+    return reasoningStream;
+  };
+  let finishReasoning = () => {
+    if (!reasoningStream) return;
+    reasoningStream.end();
+    reasoningStream = null;
+  };
+
+  let agentStream = null;
+  let ensureAgent = () => {
+    if (!threads) return output;
+    // Seal any open reasoning block so the final reply sits after it.
+    finishReasoning();
+    if (!agentStream) {
+      agentStream = threads.open({
+        commitOnEnd: true,
+        // Above the thinking row (or the REPL if thinking is already gone).
+        before: thinkingStream || currentRepl,
+      });
+    }
+    return agentStream;
+  };
+  let finishAgent = () => {
+    finishReasoning();
+    if (!agentStream) return;
+    agentStream.end();
+    agentStream = null;
+  };
+
+  /** Restore a single editable REPL with `value` (discards the empty typeahead row). */
+  let restoreRepl = value => {
+    if (!threads) return;
+    if (currentRepl) {
+      try { currentRepl.end(); } catch { /* already ended */ }
+    }
+    currentRepl = threads.open({ line: true });
+    replOut = currentRepl;
+    activePrompter?.setOutput?.(currentRepl);
+    if (value != null && value !== '') ctrl.setInput?.(value);
+    else {
+      activePrompter?.clearInput?.();
+      ctrl.showPrompt?.();
+    }
+  };
+
+  /** Before the REPL line pins: keep streamed text above the new prompt. */
+  let handleBusyBeforeLine = () => {
+    acceptDeltas = false;
+    finishAgent(); // also seals reasoning
+    clearThinking();
+  };
+
+  /** After the REPL line pins: queue inject and open a fresh bottom prompt stack. */
+  let handleBusyPrompt = line => {
+    if (!line) return;
+    injectQueue.push(line);
+    if (threads) {
+      rotateRepl();
+      ctrl.showPrompt?.();
+    }
+    startThinking();
+    textEmitted = false;
+  };
+
+  startThinking();
+  if (interactive) {
+    ctrl.setBusyBeforeLineHandler?.(handleBusyBeforeLine);
+    ctrl.setBusyLineHandler?.(handleBusyPrompt);
+    ctrl.setBusyAbortHandler?.(() => {
+      aborted = true;
+      acceptDeltas = false;
+      finishAgent();
+      if (thinkingPhase === 'waiting') {
+        // Quiet abort: drop status, erase the Enter-pinned prompt, restore one live REPL.
+        clearThinking();
+        let last = kittyst.logs.at(-1);
+        let content = last?.content;
+        let same =
+          last?.role === 'user' &&
+          (content === text || (Array.isArray(content) && content.length === 1 && content[0] === text));
+        if (same) kittyst.logs.pop();
+        // End typeahead first so uncommitLast's clearOverlay sees a clean stack,
+        // then erase the scrollback pin and repaint `> text` as the sole live row.
+        if (currentRepl) {
+          try { currentRepl.end(); } catch { /* already ended */ }
+          currentRepl = null;
+        }
+        threads?.uncommitLast?.();
+        restoreRepl(text);
+      } else {
+        abortThinking();
+        restoreRepl('');
+      }
+    });
+    // Ctrl-D while busy: ◆ Aborted, drop typeahead (no "> typed text"), then quit.
+    ctrl.setBusyQuitHandler?.(() => {
+      aborted = true;
+      acceptDeltas = false;
+      finishAgent();
+      abortThinking();
+      if (currentRepl) {
+        try { currentRepl.end(); } catch { /* already ended */ }
+        currentRepl = null;
+      }
+    });
+  }
 
   try {
-    let textEmitted = false;
     let completionOptions = {
       ...kittyst.options,
       instructions: kittyst.options.model.startsWith('oai:') && kittyst.options.instructions,
       preamble: () => preambles.map(x => typeof x === 'function' ? x() : x).flat(),
       automedia: opts.automedia,
+      images: opts.images,
+      cli: true,
       tools,
+      report,
+      toolBatch: active => {
+        toolBatchActive = !!active;
+        if (!toolBatchActive) paintThinking();
+      },
+      absorbInjects: () => injectQueue.splice(0, injectQueue.length),
+      flushReports,
+      beginIteration: () => {
+        acceptDeltas = true;
+        textEmitted = false;
+        uiStreamedText = false;
+        finishReasoning();
+        // Drop sticky Ran:/Calling: so the next HTTP wait shows Waiting/Thinking.
+        // core awaits flushReports after tools, so flashes are not cancelled.
+        clearReport();
+        paintThinking();
+      },
       metanull: opts.meta && (({ name, ...spec }) => {
         kittyst.metatools[name] = spec;
-        opts.dbg && console.log(`\n🤖 META: ${name} defined`, `(${JSON.stringify(spec, null, 2)})`);
+        opts.dbg && report(`META: ${name} defined`);
       }),
-      metainvoke: (name, args) => opts.dbg && console.log(`\n🤖 META: ${name} invoked`, `(${JSON.stringify(args, null, 2)})`),
+      metainvoke: (name, args) => opts.dbg && report(`META: ${name}`),
       reasoning: kittyst.options.reasoning && {
         ...kittyst.options.reasoning,
-        callback: (kind, x) => opts.dbg && kind === 'done' && (!opts.pipe ? console.log(`\n🤖 REASONING:`, x) : console.log(x)),
+        callback: (kind, x) => {
+          let chunk = typeof x === 'string' ? x : '';
+          if (threads) {
+            if (!acceptDeltas) return;
+            if (kind === 'delta') {
+              if (!chunk) return;
+              markThinking();
+              ensureReasoning().write(chunk);
+            } else if (kind === 'done') {
+              // Non-stream / summary-only: one shot into a fresh thread.
+              if (chunk && !reasoningStream) {
+                markThinking();
+                ensureReasoning().write(chunk);
+              }
+              finishReasoning();
+            }
+            return;
+          }
+          if (kind === 'done' && chunk && !opts.pipe) console.log(chunk);
+        },
       },
+
       stream: opts.stream,
+      narration: text => {
+        finishAgent();
+        if (uiStreamedText && threads) return;
+        process.stdout.write('\n\x1b[2m' + text + '\x1b[0m\n');
+      },
+      subagent: (description, name) => {
+        finishAgent();
+        let preview = description.slice(0, 60).replace(/\n/g, ' ');
+        process.stdout.write('\n\x1b[2m↳ ' + name + ': ' + preview + '…\x1b[0m\n');
+        report(`subagent: ${name}`);
+      },
+      subagents: opts.subagents,
       text: (kind, x) => {
+        if (threads) {
+          if (kind === 'delta') {
+            if (!acceptDeltas) return;
+            markResponding();
+            ensureAgent().write(x);
+            textEmitted = true;
+            uiStreamedText = true;
+          } else if (kind === 'done') {
+            finishAgent();
+          }
+          return;
+        }
         if (kind !== 'delta') return;
         !textEmitted && console.log();
         output.write(x);
         textEmitted = true;
       },
       img: (_, x) => {
-        console.log();
-        !opts.pipe ? console.log(`\n🤖 IMAGE GENERATED:`, x) : console.log(x)
+        finishAgent();
+        if (interactive) report(`IMAGE GENERATED`);
+        else {
+          console.log();
+          !opts.pipe ? console.log(`\n🤖 IMAGE GENERATED:`, x) : console.log(x);
+        }
       },
       checkpoint: () => {
         if (!fname) return;
@@ -807,8 +1251,10 @@ while (true) {
 
     await runner();
 
-    if (opts.stream) console.log();
-    else {
+    finishAgent();
+    if (!aborted) stopThinking();
+    if (opts.stream && !threads) console.log();
+    else if (!opts.stream) {
       const last = kittyst.logs.at(-1);
       if (last?.role === 'assistant') {
         let msg = last.content .map(x => typeof x === 'string' ? x : (x.url && `Media URL: ${x.url}`) ?? (x.data && `JSON: ${JSON.stringify(x.data, null, 2)}`)) .join('\n\n');
@@ -816,10 +1262,75 @@ while (true) {
       }
     }
   } catch (err) {
-    !err.toString().includes('AbortError') && console.error(err);
+    if (ac.signal.aborted || err?.name === 'AbortError' || String(err).includes('AbortError')) {
+      aborted = true;
+    } else {
+      console.error(err);
+    }
   } finally {
-    prompt.endCompletion();
+    finishAgent();
+    activeReport = () => {};
+    // Ctrl-C already cleaned the status / restored REPL; don't pin Thought-for again.
+    if (aborted) {
+      if (thinkingStream) {
+        if (thinkingPhase === 'waiting') clearThinking();
+        else abortThinking();
+      }
+    } else {
+      stopThinking();
+    }
+    ctrl.endCompletion();
   }
 }
 
+async function readAllStdin() {
+  let chunks = [];
+  for await (const chunk of input) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// KITTY_ONESHOT=1: kittyd feeds the whole stdin as one prompt, then the process exits.
+if (process.env.KITTY_ONESHOT === '1') {
+  let text = (await readAllStdin()).trim();
+  if (text) {
+    await runTurn(text, {
+      startCompletion() { return new AbortController(); },
+      endCompletion() {},
+    });
+  }
+  process.exit(0);
+}
+
+let prompt = prompter({
+  prompt: '> ',
+  pipe: opts.pipe ?? !process.stdin.isTTY,
+  output: replOut,
+});
+activePrompter = prompt;
+// Raw mode usually handles Ctrl-C via keypress; this catches cooked-mode ^C (no exit).
+process.on('SIGINT', () => {
+  activePrompter?.handleSigint?.();
+});
+
+/* --------------------------------------------------
+ * REPL loop
+ * -------------------------------------------------- */
+!opts.pipe && (fname ? console.log('Now working on:', fname) : console.log(`Now working ephemeral.`));
+console.log();
+
+while (true) {
+  // Blank spacer only when Threads is not managing the live overlay.
+  if (!threads && (!opts.pipe || kittyst.logs.some(x => x.role === 'user'))) console.log();
+  const text = await prompt.ask();
+  if (text == null) break;
+  if (!text) continue;
+  await runTurn(text, prompt);
+}
+
 prompt.close();
+// Clean exit: two trailing newlines, then leave (one Ctrl-D used to hang on open handles).
+try { output.write('\n\n'); } catch { /* ignore */ }
+try { threads?.close?.(); } catch { /* ignore */ }
+process.exit(0);
