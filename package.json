@@ -1,6 +1,6 @@
 {
   "name": "@camilaprav/kittygpt",
-  "version": "0.0.72",
+  "version": "0.0.74",
   "description": "A friendly, minimalist, fully-featured ChatGPT completion library",
   "main": "completion.js",
   "type": "module",
@@ -8,26 +8,28 @@
   "license": "GPL-v3.0+",
   "scripts": {
     "test": "playwright test",
-    "node-test": "node --env-file=.env node-test.js"
+    "node-test": "node --env-file=.env node-test.js",
+    "deploy": "rm -rf public && mkdir public && cp -r providers components controllers pages media webfoundry public/ && cp index.html completion.js autoassist.js voicechat.js bimap.js core.js wf.config.js wf.uiconfig.json public/ && netlify deploy --prod"
   },
   "bin": {
     "kitty": "./kitty-cli.js",
-    "kitty-dump": "./kitty-dump.js"
+    "kitty-dump": "./kitty-dump.js",
+    "kittyd": "./kittyd-cli.js"
   },
   "repository": {
     "type": "git",
     "url": "git@githubcom:camilaprav/kittygpt.git"
   },
   "dependencies": {
-    "@seald-io/nedb": "^4.1.2",
+    "@libsql/client": "^0.15.15",
     "commander": "^14.0.2",
     "dotenv": "^16.6.1",
-    "mic": "^2.1.2",
     "mrmime": "^2.0.1",
-    "speaker": "^0.5.5",
+    "openai": "^6.38.0",
+    "pdfkit": "^0.20.2",
     "typescript": "^5.9.3",
-    "wrtc": "^0.4.7",
-    "ws": "^8.18.3"
+    "ws": "^8.18.3",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.52.0",

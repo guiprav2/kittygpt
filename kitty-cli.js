@@ -7,10 +7,11 @@ import path from 'path';
 import { Command } from 'commander';
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'fs';
 import { createImageTools } from './image_tools.js';
-import { spawn, spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import { stdin as input, stdout as output } from 'process';
 import Threads from './stream-threads.js';
 import KittyReadline from './kitty-readline.js';
+import { getRunReport } from './core.js';
 
 const env = path.join(os.homedir(), '.kittygpt', '.env');
 if (!existsSync(env)) { console.error(`Missing ${env}`); process.exit(1) }
@@ -26,7 +27,7 @@ program
   .name('kitty')
   .description('KittyGPT interactive CLI')
   .argument('[state]', 'JSON file to load/save conversation state')
-  .option('--model <model>', 'Model specifier (oai:*, oail:*, xai:*)')
+  .option('--model <model>', 'Model specifier (oai:*, oail:*, xai:*, local:*; default $KITTY_DEFAULT_MODEL or xai:grok-4.5)')
   .option('--image-model <model>', 'Image tool model (oai:*, oail:*, xai:*). Defaults to the chat model')
   .option('--reasoning <level>', 'Reasoning effort: low | medium | high')
   .option('--instructions <file>', 'Path to instructions file')
@@ -43,12 +44,205 @@ program
   .option('--no-plan', 'Disable planning tool')
   .option('--no-subagents', 'Disable subagent support')
   .option('--no-images', 'Disable image_analyze and image_edit tools')
+  .option('--no-web', 'Disable web_search and web_grep tools')
   .option('--pipe', 'Enables shell piping mode')
+  .option('--max-context <k>', 'Max context window size in kilotokens (default 250)', v => {
+    let n = Number(v);
+    if (!Number.isInteger(n) || n <= 0) throw new Error('--max-context must be a positive integer');
+    return n;
+  })
   .option('--dbg', 'Debug output')
   .parse(process.argv);
 
 const opts = program.opts();
 const fname = program.args[0];
+
+/* --------------------------------------------------
+ * Context windows (logs is array-of-windows; each window is turn[])
+ * -------------------------------------------------- */
+let DEFAULT_MAX_CONTEXT_K = 250;
+let CONTEXT_ROLLOVER_RATIO = 0.8;
+
+/** Normalize legacy flat logs[] → logs[][] ; keep newest window as active. */
+function normalizeContextState(state) {
+  if (!state || typeof state !== 'object') state = {};
+  state.options ||= {};
+  state.metatools ||= {};
+  state.memory ||= {};
+  state.tokenUsage ||= { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+
+  let logs = state.logs;
+  let windows;
+  if (!Array.isArray(logs) || logs.length === 0) {
+    windows = [[]];
+  } else if (Array.isArray(logs[0])) {
+    windows = logs.map(w => (Array.isArray(w) ? w : []));
+    if (!windows.length) windows = [[]];
+  } else {
+    // legacy flat list of turns
+    windows = [logs];
+  }
+  state.contextLogs = windows;
+  // state.logs may later become an accessor to the active window
+  state.logs = windows;
+  return state;
+}
+
+function activeWindowIndex(state = kittyst) {
+  let w = state.contextLogs || state.logs;
+  if (!Array.isArray(w) || !w.length) return 0;
+  if (!Array.isArray(w[0])) return 0;
+  return Math.max(0, w.length - 1);
+}
+
+function activeWindow(state = kittyst) {
+  let w = state.contextLogs;
+  if (!Array.isArray(w) || !w.length) {
+    state.contextLogs = [[]];
+    return state.contextLogs[0];
+  }
+  if (!Array.isArray(w[0])) {
+    state.contextLogs = [w];
+    return state.contextLogs[0];
+  }
+  return w[w.length - 1];
+}
+
+/** 1-based window number for display / tools. */
+function activeWindowNum(state = kittyst) {
+  return activeWindowIndex(state) + 1;
+}
+
+/** Resolve turn index: supports negative indices (from end), like Python. */
+function resolveTurnIndex(len, idx) {
+  let i = Number(idx);
+  if (!Number.isFinite(i)) throw new Error(`Invalid turn index: ${idx}`);
+  i = Math.trunc(i);
+  if (i < 0) i = len + i;
+  if (i < 0 || i >= len) throw new Error(`Turn index out of range: ${idx} (window length ${len})`);
+  return i;
+}
+
+/**
+ * Resolve inclusive turn range [from, to] with negative indices.
+ * Defaults: from=0, to=len-1. Empty window → empty slice.
+ */
+function resolveTurnRange(len, from, to) {
+  if (len <= 0) return { start: 0, end: 0 };
+  let start = from == null ? 0 : resolveTurnIndex(len, from);
+  let end = to == null ? len - 1 : resolveTurnIndex(len, to);
+  if (start > end) [start, end] = [end, start];
+  return { start, end };
+}
+
+/** JSON byte size of a value. */
+function jsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value ?? null), 'utf8');
+}
+
+function formatKTokens(n) {
+  let v = Number(n) || 0;
+  if (v < 1000) return String(Math.round(v));
+  let k = v / 1000;
+  let s = k >= 100 ? k.toFixed(0) : k >= 10 ? k.toFixed(1) : k.toFixed(1);
+  s = s.replace(/\.0$/, '');
+  return s + 'K';
+}
+
+function contextStatusSuffix() {
+  let used = contextFillTokens();
+  let maxK = Number(kittyst?.options?.maxContextK) || DEFAULT_MAX_CONTEXT_K;
+  let maxTok = maxK * 1000;
+  let win = activeWindowNum();
+  // Always show token fill; include window number only after the first window.
+  let parts = `${formatKTokens(used)} / ${formatKTokens(maxTok)} tokens`;
+  if (win > 1) parts += `, window #${win}`;
+  return `(${parts})`;
+}
+
+function appendContextStatus(label) {
+  let base = String(label ?? '').replace(/\s+/g, ' ').trim() || 'Thinking...';
+  // Strip previous context suffix if re-painting
+  base = base.replace(/\s*\(\s*[\d.]+K?\s*\/\s*[\d.]+K?\s*tokens(?:,\s*(?:context )?window\s*#?\d+)?\s*\)\s*$/i, '').trim();
+  return `${base} ${contextStatusSuffix()}`;
+}
+
+function saveState() {
+  if (!fname) return;
+  let windows = kittyst.contextLogs || kittyst.logs;
+  if (!Array.isArray(windows)) windows = [[]];
+  if (windows.length && !Array.isArray(windows[0])) windows = [windows];
+  let logs = windows.map(win =>
+    (win || []).filter(x => x && !x.instructions && !x.agentsmd)
+  );
+  while (logs.length > 1 && (!logs.at(-1) || logs.at(-1).length === 0)) logs.pop();
+  if (!logs.length) logs = [[]];
+  let { contextLogs, _logsFacade, ...rest } = kittyst;
+  let out = {
+    ...rest,
+    logs,
+    tokenUsage: kittyst.tokenUsage || { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+  };
+  writeFileSync(fname, JSON.stringify(out, null, 2));
+}
+
+/** Get window by 1-based number; negative: -1 = previous, etc. Cannot read active (current) as "previous archive" only — allow any existing including current. */
+function getWindows() {
+  let w = kittyst.contextLogs;
+  if (!Array.isArray(w) || !w.length) {
+    kittyst.contextLogs = [[]];
+    return kittyst.contextLogs;
+  }
+  if (!Array.isArray(w[0])) {
+    kittyst.contextLogs = [w];
+    return kittyst.contextLogs;
+  }
+  return w;
+}
+
+function getWindowByNum(windowNum) {
+  let windows = getWindows();
+  let n = Number(windowNum);
+  if (!Number.isFinite(n)) throw new Error(`Invalid window_num: ${windowNum}`);
+  n = Math.trunc(n);
+  let len = windows.length;
+  if (n === 0) throw new Error('window_num must not be 0 (windows are 1-based)');
+  let idx = n > 0 ? n - 1 : len + n; // -1 → last (active), -2 → previous, etc.
+  if (idx < 0 || idx >= len) {
+    throw new Error(`window_num ${windowNum} out of range (have ${len} window(s), active is ${len})`);
+  }
+  return { idx, num: idx + 1, turns: windows[idx] || [] };
+}
+
+function stringifyTurn(t) {
+  try {
+    return JSON.stringify(t);
+  } catch {
+    return String(t);
+  }
+}
+
+function turnSearchText(t) {
+  if (t == null) return '';
+  if (typeof t === 'string') return t;
+  let parts = [];
+  let walk = v => {
+    if (v == null) return;
+    if (typeof v === 'string') { parts.push(v); return; }
+    if (typeof v === 'number' || typeof v === 'boolean') { parts.push(String(v)); return; }
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (typeof v === 'object') {
+      for (let [k, val] of Object.entries(v)) {
+        if (k === 'encrypted_content') continue;
+        walk(val);
+      }
+    }
+  };
+  walk(t);
+  return parts.join('\n');
+}
+
+
 
 /* Live REPL + agent rows share the terminal without clobbering each other.
  * Layout while a reply streams:
@@ -63,8 +257,13 @@ let interactive = !!threads;
 let currentRepl = null;
 let replOut = output;
 let activePrompter = null;
-/** Turn-scoped status reporter; tools() handlers call this. */
-let activeReport = () => {};
+/** Fallback when no run ALS sink is active (idle / outside run()). */
+let turnReport = () => {};
+/** tools() handlers call this; nested spawn_agent runs shadow via getRunReport(). */
+let activeReport = msg => {
+  let sink = getRunReport();
+  (sink || turnReport)(msg);
+};
 let STATUS_MAX = 64;
 
 /** `Running: cmd ...` — fixed trailing ellipsis; trim cmd so total ≤ STATUS_MAX. */
@@ -95,6 +294,21 @@ if (threads) {
   replOut = currentRepl;
 }
 
+/**
+ * Print a finished block of text. With Threads, it's pinned into scrollback above `before`
+ * (default: the REPL row) so the live overlay stays intact; otherwise written to stdout/stderr.
+ */
+function emit(text = '', { before = currentRepl, stderr = false } = {}) {
+  text = String(text ?? '');
+  if (threads) {
+    let s = threads.open({ commitOnEnd: true, before });
+    s.write(text);
+    s.end();
+    return;
+  }
+  (stderr ? process.stderr : output).write(text + '\n');
+}
+
 /** After a submit, drop the old (empty) prompt row and open a fresh REPL thread at the bottom. */
 function rotateRepl() {
   if (!threads) return;
@@ -122,20 +336,239 @@ if (fname) {
 
 kittyst ??= {
   options: {
-    model: opts.model || 'oai:gpt-6-luna',
+    model: opts.model || process.env.KITTY_DEFAULT_MODEL || 'xai:grok-4.5',
     cid: crypto.randomUUID(),
     instructions: null,
     reasoning: opts.reasoning
       ? { effort: opts.reasoning, summary: 'auto' }
       : undefined,
+    maxContextK: DEFAULT_MAX_CONTEXT_K,
   },
   metatools: {},
-  logs: [],
+  logs: [[]],
   memory: {},
+  tokenUsage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
 };
 
+normalizeContextState(kittyst);
+if (opts.maxContext != null) {
+  kittyst.options.maxContextK = opts.maxContext;
+} else if (!(Number(kittyst.options.maxContextK) > 0)) {
+  kittyst.options.maxContextK = DEFAULT_MAX_CONTEXT_K;
+}
+
+
+/** Active window turns — `kittyst.logs` is multi-window; use activeLogs for the current window array. */
+function activeLogs() {
+  return activeWindow(kittyst);
+}
+
+/**
+ * Compatibility: much of the CLI treats kittyst.logs as the active turn list.
+ * Keep real multi-window data in kittyst.contextLogs; expose kittyst.logs as the active window via accessor.
+ */
+function installLogsFacade() {
+  if (kittyst._logsFacade) return;
+  // Move windows to contextLogs if not already
+  if (!Array.isArray(kittyst.contextLogs)) {
+    normalizeContextState(kittyst);
+    kittyst.contextLogs = kittyst.logs; // windows
+  } else {
+    normalizeContextState({ ...kittyst, logs: kittyst.contextLogs });
+  }
+  let windows = kittyst.contextLogs;
+  if (!Array.isArray(windows[0]) && Array.isArray(windows)) {
+    // contextLogs still flat? wrap
+    windows = Array.isArray(windows[0]) ? windows : [windows];
+    kittyst.contextLogs = windows;
+  }
+  Object.defineProperty(kittyst, 'logs', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      let w = this.contextLogs;
+      if (!Array.isArray(w) || !w.length) {
+        this.contextLogs = [[]];
+        return this.contextLogs[0];
+      }
+      return w[w.length - 1];
+    },
+    set(v) {
+      if (!Array.isArray(this.contextLogs) || !this.contextLogs.length) this.contextLogs = [[]];
+      // If assigned a windows array (array of arrays), replace all
+      if (Array.isArray(v) && (v.length === 0 || Array.isArray(v[0]))) {
+        this.contextLogs = v.length ? v : [[]];
+        return;
+      }
+      this.contextLogs[this.contextLogs.length - 1] = Array.isArray(v) ? v : [];
+    },
+  });
+  kittyst._logsFacade = true;
+}
+installLogsFacade();
+kittyst.windowTokenUsage ||= { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+if (!kittyst.windowTokenUsage.total_tokens && kittyst.tokenUsage?.total_tokens) {
+  kittyst.windowTokenUsage = { ...kittyst.tokenUsage };
+}
+
+/** Archive active window and start a fresh one when fill ≥ 80% of max context. */
+function maybeRolloverContext(reason = 'capacity') {
+  let maxK = Number(kittyst.options.maxContextK) || DEFAULT_MAX_CONTEXT_K;
+  let maxTok = maxK * 1000;
+  let used = contextFillTokens();
+  if (maxTok <= 0 || used < maxTok * CONTEXT_ROLLOVER_RATIO) return false;
+
+  let windows = getWindows();
+  let active = windows[windows.length - 1];
+  if (!Array.isArray(active)) {
+    active = [];
+    windows[windows.length - 1] = active;
+  }
+  // Snapshot sealed window (deep-ish copy of turn list)
+  let sealed = active.slice();
+  let oldNum = windows.length;
+  // Replace last slot with sealed snapshot; keep the same `active` array object as the new window (core holds this ref).
+  windows[windows.length - 1] = sealed;
+  active.length = 0;
+  windows.push(active);
+  kittyst.contextLogs = windows;
+
+  let newNum = windows.length;
+  let prevWindows = [];
+  for (let i = 0; i < windows.length - 1; i++) {
+    let turns = windows[i] || [];
+    prevWindows.push({
+      window_num: i + 1,
+      turn_count: turns.length,
+      bytes: jsonBytes(turns),
+    });
+  }
+  let prevSummary = prevWindows.length
+    ? prevWindows.map(w => `#${w.window_num}: ${w.turn_count} turns, ${w.bytes} bytes`).join('; ')
+    : '(none)';
+
+  let notice = {
+    type: 'message',
+    role: 'system',
+    content: [
+      [
+        `Context window rollover (${reason}).`,
+        `Window ${oldNum} is sealed (≥ ${Math.round(CONTEXT_ROLLOVER_RATIO * 100)}% of ${maxK}K tokens).`,
+        `You are now on context window ${newNum} of ${newNum}.`,
+        `Archived windows (not in this prompt): ${prevSummary}.`,
+        ``,
+        `REQUIRED before any other work: issue tool calls to rebuild context from archived windows.`,
+        `Do not answer the user, plan in prose only, or invent prior state. Use tools first.`,
+        ``,
+        `Tools:`,
+        `- context_window_info`,
+        `- context_grep({ pattern, flags?, max_matches? }) → [{ window_num, turn }]`,
+        `- context_size / context_read({ window_num, from_turn?, to_turn? })`,
+        `window_num: 1-based; -1 = this window; -2 = sealed window ${oldNum}.`,
+        `from_turn/to_turn: 0-based inclusive; negatives from end (-1 = last turn).`,
+        ``,
+        `Minimum tool sequence this turn:`,
+        `1) context_window_info`,
+        `2) context_grep on window-relevant patterns (user goal, plan, TODO, error, path names)`,
+        `3) context_read matching turns from window ${oldNum} (or window_num: -2)`,
+        `4) Then continue the user task with full tools (shell, apply_patch, …).`,
+      ].join('\n'),
+    ],
+    contextRollover: true,
+    from_window: oldNum,
+    to_window: newNum,
+    reason,
+    previous_windows: prevWindows,
+  };
+  active.push(notice);
+  // One-shot: next model sample must call tools (cleared after that request is built).
+  kittyst.forceToolsOnce = true;
+  // Fill accounting for the new window starts fresh.
+  kittyst.windowTokenUsage = {
+    input_tokens: 0,
+    output_tokens: 0,
+    total_tokens: 0,
+    last_fill_tokens: 0,
+    last_turn_count: active.length,
+  };
+  saveState();
+  try { paintThinkingGlobal?.(); } catch {}
+  return true;
+}
+
+function noteTokenUsage(sessionTotals, delta) {
+  kittyst.tokenUsage = {
+    input_tokens: sessionTotals.input_tokens || 0,
+    output_tokens: sessionTotals.output_tokens || 0,
+    total_tokens: sessionTotals.total_tokens || 0,
+  };
+  let wu = kittyst.windowTokenUsage || (kittyst.windowTokenUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+  if (delta) {
+    wu.input_tokens = (wu.input_tokens || 0) + (delta.input_tokens || 0);
+    wu.output_tokens = (wu.output_tokens || 0) + (delta.output_tokens || 0);
+    wu.total_tokens = (wu.total_tokens || 0) + (delta.total_tokens || 0);
+    // Snapshot of the latest request: its input already covers the whole prompt sent.
+    let inp = Number(delta.input_tokens ?? delta.prompt_tokens ?? 0) || 0;
+    let out = Number(delta.output_tokens ?? delta.completion_tokens ?? 0) || 0;
+    wu.last_fill_tokens = inp + out;
+    wu.last_turn_count = activeWindow().length;
+  }
+  // Recompute fill from window usage
+  try { paintThinkingGlobal?.(); } catch {}
+}
+
+let paintThinkingGlobal = null;
+
+/** Rough token estimate for content not yet measured by the provider (~4 bytes/token). */
+function estimateTokens(value) {
+  return Math.ceil(jsonBytes(value) / 4);
+}
+
+/**
+ * Current fill of the active context window, in tokens.
+ * Uses the provider-reported size of the latest request (input + output) as the base,
+ * plus a byte-based estimate for turns appended since then (e.g. tool outputs).
+ * Falls back to estimating the whole window when no usage has been reported yet.
+ */
+function contextFillTokens() {
+  if (!kittyst) return 0;
+  let win = activeWindow();
+  let wu = kittyst.windowTokenUsage || {};
+  let base = Number(wu.last_fill_tokens) || 0;
+  let since = Number.isInteger(wu.last_turn_count) ? wu.last_turn_count : 0;
+  if (!base || since > win.length) {
+    // No reliable provider snapshot yet — estimate the full active window.
+    return win.length ? estimateTokens(win) : 0;
+  }
+  let pending = win.slice(since);
+  let fill = base + (pending.length ? estimateTokens(pending) : 0);
+  // Also never under-report vs full-window estimate (tool-heavy turns can dwarf last_fill).
+  let fullEst = estimateTokens(win);
+  return Math.max(fill, fullEst);
+}
+
+/**
+ * Context capacity check. Rollover is intentionally limited to user-prompt
+ * boundaries (`before_prompt`) so we never seal a window mid-tool-loop.
+ * Other phases only refresh the status line paint.
+ */
+async function onContextCheck({ phase } = {}) {
+  try { paintThinkingGlobal?.(); } catch {}
+  // Only detect need & rollover when the user sends a new prompt.
+  if (phase !== 'before_prompt' && phase !== 'user_prompt') return false;
+  let maxK = Number(kittyst.options.maxContextK) || DEFAULT_MAX_CONTEXT_K;
+  let maxTok = maxK * 1000;
+  let used = contextFillTokens();
+  if (maxTok > 0 && used >= maxTok * CONTEXT_ROLLOVER_RATIO) {
+    return !!maybeRolloverContext(phase || 'before_prompt');
+  }
+  return false;
+}
+
+
+
 if (opts.stream && kittyst.options.model.startsWith('oail:'))
-  console.warn(`oail doesn't support streaming with tools; will downgrade automatically.`);
+  emit(`oail doesn't support streaming with tools; will downgrade automatically.`, { stderr: true });
 
 /* --------------------------------------------------
  * Apply CLI overrides
@@ -150,6 +583,24 @@ if (opts.reasoning) {
 }
 
 kittyst.options.instructions = opts.vanilla ? '' : `You are a coding agent running in KittyGPT CLI, a terminal-based coding assistant. KittyGPT CLI is an free software project led by Gui Prá (gui@guiprav.com). You are expected to be precise, safe, and helpful.
+
+
+# Context windows
+
+The harness manages a sliding set of context windows when the session grows large.
+
+- Status line always shows (used / max tokens); after window 1 it also shows window #N (1-based).
+- Default max is 250K tokens (--max-context <k> overrides). When the user sends a new prompt and fill is ≥80%, the harness archives the current window and starts window N+1, inserting a system notice (rollover does not interrupt an in-flight tool loop).
+- You receive only the **active** window in the model context. Older windows are not in the prompt.
+- Use tools to recall prior windows:
+  - context_window_info — counters and fill ratio
+  - context_grep — { pattern, flags?, max_matches? } → [{ window_num, turn }, ...] (turn is 0-based)
+  - context_size — byte size of a turn range (JSON)
+  - context_read — fetch turn objects for a range
+- window_num is 1-based; negatives count from the end (-1 = active window, -2 = previous).
+- Turn indices from_turn / to_turn are 0-based and support negatives (-1 = last turn, -3 = third-from-last). Ranges are inclusive.
+- After a rollover, continue the user task; use context_* tools instead of asking the user to re-paste earlier material.
+
 
 Your capabilities:
 
@@ -273,12 +724,15 @@ If you need to write a plan, only write high quality plans, not low quality ones
 
 You are a coding agent. Please keep going until the query is completely resolved, before ending your turn and yielding back to the user. Only terminate your turn when you are sure that the problem is solved. Autonomously resolve the query to the best of your ability, using the tools available to you, before coming back to the user. Do NOT guess or make up an answer.
 
+When the model API supports it, mid-turn narration may be marked as commentary or partial answers, and the runtime may continue the agent loop until a final answer (or an explicit end of turn). Prefer calling tools to make progress rather than stopping with only a plan. Only end your turn when the task is complete or you must wait on the user.
+
+
 You MUST adhere to the following criteria when solving queries:
 
 - Working on the repo(s) in the current environment is allowed, even if they are proprietary.
 - Analyzing code for vulnerabilities is allowed.
 - Showing user code and tool call details is allowed.
-- Use the \`apply_patch\` tool to edit files (NEVER try \`applypatch\` or \`apply-patch\`, only \`apply_patch\`): {"command":["apply_patch","*** Begin Patch\\\\n*** Update File: path/to/file.py\\\\n@@ def example():\\\\n- pass\\\\n+ return 123\\\\n*** End Patch"]}
+- Use the \`apply_patch\` tool to edit files (NEVER try \`applypatch\` or \`apply-patch\`, only \`apply_patch\`): {"patch":"*** Begin Patch\n*** Update File: path/to/file.py\n@@ def example():\n- pass\n+ return 123\n*** End Patch"}
 
 If completing the user's task requires writing or modifying files, your code and final answer should follow these coding guidelines, though user instructions (i.e. AGENTS.md) may override these guidelines:
 
@@ -408,8 +862,11 @@ For casual greetings, acknowledgements, or other one-off conversational messages
 
 ## Shell commands
 
-When using the shell, you must adhere to the following guidelines:
+The \`shell\` tool takes a single string \`command\` and runs it with \`bash -c\` (or \`$SHELL -c\`). It is **not** an argv array.
 
+- Put the full command line in \`command\` as one string. Pipes, redirects, globs, and \`&&\` / \`||\` work as in a normal shell.
+- Prefer heredocs for multi-line input instead of awkward quoting, e.g. \`cat <<'EOF' > file.txt\n...\nEOF\`.
+- Do **not** use \`shell\` to run \`apply_patch\`. File edits go through the \`apply_patch\` tool only.
 - When searching for text or files, prefer using \`rg\` or \`rg --files\` respectively because \`rg\` is much faster than alternatives like \`grep\`. (If the \`rg\` command is not found, then use alternatives.)
 - Read files in chunks with a max chunk size of 250 lines. Do not use python scripts to attempt to output larger chunks of a file. Command line output will be truncated after 10 kilobytes or 256 lines of output, regardless of the command used.
 
@@ -425,7 +882,7 @@ If all steps are complete, ensure you call \`update_plan\` to mark all steps as 
 
 ## \`apply_patch\`
 
-Use the \`apply_patch\` shell command to edit files.
+Use the \`apply_patch\` tool to edit files. Pass the entire patch document as the \`patch\` parameter (not via \`shell\`).
 Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:
 
 *** Begin Patch
@@ -489,18 +946,32 @@ A full patch can combine several operations:
 
 It is important to remember:
 
+- Call the \`apply_patch\` **tool** with a \`patch\` string argument only. Never invoke it via \`shell\`, and never pass an argv array.
 - You must include a header with your intended action (Add/Delete/Update)
 - You must prefix new lines with \`+\` even when creating a new file
 - File references can only be relative, NEVER ABSOLUTE.
+- Hunk lines are marked by the first character: \` \` (context), \`-\` (delete), \`+\` (add). The rest of the line is the file text.
+- If the file text itself starts with \`-\` or \`+\` (e.g. markdown bullets or diffs), that character is still part of the payload: deleting a markdown line \`- item\` is a hunk line \`-- item\` (delete marker + \`- item\`). Adding one is \`+- item\`.
 
 You can invoke apply_patch like:
 
 \`\`\`
-shell {"command":["apply_patch","*** Begin Patch\\n*** Add File: hello.txt\\n+Hello, world!\\n*** End Patch\\n"]}
+apply_patch {"patch":"*** Begin Patch\n*** Add File: hello.txt\n+Hello, world!\n*** End Patch\n"}
 \`\`\``;
 
 if (!opts.vanilla && opts.images !== false) {
   kittyst.options.instructions += '\n- Call image_analyze to answer a question about an image and image_edit to change an image. Image tools use the chat model unless --image-model overrides it. Image arguments accept data URIs, relative, or absolute paths. image_edit returns a data URI. Pass output as a relative or absolute path to write the edited image and get that absolute path back. Pass aspect_ratio to set 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 2:1, 1:2, 19.5:9, 9:19.5, 20:9, 9:20, 21:9, 5:2, or auto; omit it to keep the source ratio.\n';
+}
+
+let subagentInstructions = `# Sub-agents (\`spawn_agent\`)
+- \`spawn_agent\` starts a background sub-agent and returns \`{ status: "started", ... }\` immediately. Several spawns in one batch run concurrently.
+- Results arrive later as user messages beginning with \`[subagent <name> finished]\`. Until then, do **not** redo that sub-agent's task yourself (no duplicate scouting, searching, or implementation).
+- You may keep doing **unrelated** work in parallel while sub-agents run.
+- If you have nothing useful to do besides waiting, end your turn with a short message and **no tool calls**. The harness will deliver the sub-agent results and you can consolidate then.
+`;
+
+if (!opts.vanilla && opts.subagents !== false) {
+  kittyst.options.instructions += '\n\n' + subagentInstructions;
 }
 
 if (opts.instructions) {
@@ -515,6 +986,11 @@ if (opts.system) {
 }
 
 let preambles = [{ role: 'system', content: [`Thread memory: ${JSON.stringify(kittyst.memory)}`] }];
+// xai/oail do not get options.instructions unless --instructions was passed; keep sub-agent
+// guidance in preamble so every provider sees it.
+if (!opts.vanilla && opts.subagents !== false) {
+  preambles.push({ role: 'system', content: [subagentInstructions] });
+}
 await Promise.all(opts.preamble?.map?.(async x => {
   if (x.endsWith('.js')) return preambles.push((await import(`${process.cwd()}/${x}`)).default);
   let fstr = readFileSync(x, { encoding: 'utf8' });
@@ -544,61 +1020,83 @@ function tools() {
   /* ---------- shell tool ---------- */
   if (opts.shell) {
     t.shell = {
-      description: 'Runs a command (argv array) and returns stdout/stderr.',
+      description: 'Runs a shell command string via bash -c and returns stdout/stderr. Supports pipes, redirects, and heredocs.',
       parameters: {
         type: 'object',
         properties: {
-          command: { type: 'array', items: { type: 'string' } },
+          command: { type: 'string', description: 'Shell command to run (bash -c). Prefer heredocs for multi-line input.' },
           timeout_ms: { type: 'number' },
           workdir: { type: 'string' },
         },
         required: ['command'],
         additionalProperties: false,
       },
-      handler: async ({ command }) => {
-        let cmdline = Array.isArray(command) ? command.join(' ') : String(command);
+      handler: async ({ command, timeout_ms, workdir }) => {
+        let cmdline = String(command ?? '');
+        if (!cmdline.trim()) throw new Error('command must be a non-empty string');
+
         activeReport(formatShellRunning(cmdline));
 
         let chunks = [];
         let exitCode = 0;
+        let timedOut = false;
 
         try {
-          if (!Array.isArray(command) || !command.length) {
-            throw new Error('command must be a non-empty array');
-          }
-
-          const [file, ...args] = command;
-
-          if (file === 'apply_patch') {
-            if (args.length !== 1) throw new Error(`apply_patch takes a single positional parameter`);
-            let tmp = `/tmp/${Date.now()}.patch`;
-            writeFileSync(tmp, args[0], 'utf8');
-            spawnSync(process.env.EDITOR || 'vim', [tmp], { stdio: 'inherit' });
-            let patched = readFileSync(tmp, 'utf8');
-            unlinkSync(tmp);
-            if (!patched.trim()) {
-              activeReport(formatShellRan(cmdline, 1));
-              return { success: false, error: `user rejected patch, ask what to do differently` };
-            }
-            let patchedResult = applyPatch(patched);
-            activeReport(formatShellRan(cmdline, 0));
-            return patchedResult;
-          }
+          let shellBin = process.env.SHELL || '/bin/bash';
+          if (!/\b(bash|sh|zsh|dash)$/.test(shellBin)) shellBin = '/bin/bash';
 
           await new Promise(resolve => {
-            const child = spawn(file, args, {
+            let settled = false;
+            let done = () => {
+              if (settled) return;
+              settled = true;
+              resolve();
+            };
+
+            // detached so the child is a process-group leader; we can kill the whole tree on timeout.
+            let child = spawn(shellBin, ['-c', cmdline], {
               stdio: ['ignore', 'pipe', 'pipe'],
+              cwd: workdir || undefined,
+              env: process.env,
+              detached: true,
             });
+
+            let killTree = sig => {
+              if (child.pid == null) return;
+              try { process.kill(-child.pid, sig); } catch {}
+              try { child.kill(sig); } catch {}
+            };
+
+            let timer = null;
+            let killWait = null;
+            if (timeout_ms && timeout_ms > 0) {
+              timer = setTimeout(() => {
+                timedOut = true;
+                exitCode = 124;
+                chunks.push(`[timeout after ${timeout_ms}ms]`);
+                killTree('SIGKILL');
+                // If close never fires (stubborn grandchildren), still finish the tool call.
+                killWait = setTimeout(() => done(), 1000);
+              }, timeout_ms);
+            }
 
             child.stdout?.setEncoding('utf8');
             child.stderr?.setEncoding('utf8');
 
-            child.stdout?.on('data', d => chunks.push(d));
-            child.stderr?.on('data', d => chunks.push(d));
-            child.on('error', e => chunks.push(String(e)));
+            child.stdout?.on('data', d => { if (!settled) chunks.push(d); });
+            child.stderr?.on('data', d => { if (!settled) chunks.push(d); });
+            child.on('error', e => {
+              if (timer) clearTimeout(timer);
+              if (killWait) clearTimeout(killWait);
+              chunks.push(String(e));
+              if (!timedOut) exitCode = 1;
+              done();
+            });
             child.on('close', code => {
-              exitCode = code ?? 0;
-              resolve();
+              if (timer) clearTimeout(timer);
+              if (killWait) clearTimeout(killWait);
+              if (!timedOut) exitCode = code ?? 0;
+              done();
             });
           });
         } catch (err) {
@@ -609,12 +1107,41 @@ function tools() {
         activeReport(formatShellRan(cmdline, exitCode));
 
         let out = chunks.join('');
+        if (timedOut || exitCode !== 0) {
+          out = (out ? out.replace(/\s*$/, '') + '\n' : '') + `[exit ${exitCode}${timedOut ? ', timeout' : ''}]`;
+        }
         return out.length > 1024 * 128
           ? out.slice(0, 1024 * 128) + ' [truncated]'
           : out;
       },
     };
   }
+
+  /* ---------- apply_patch tool ---------- */
+  t.apply_patch = {
+    description: 'Apply a file-oriented patch. Pass the full patch text (*** Begin Patch ... *** End Patch).',
+    parameters: {
+      type: 'object',
+      properties: {
+        patch: { type: 'string', description: 'Full apply_patch document including Begin/End markers' },
+      },
+      required: ['patch'],
+      additionalProperties: false,
+    },
+    handler: async ({ patch }) => {
+      let body = String(patch ?? '');
+      if (!body.trim()) throw new Error('patch must be a non-empty string');
+      activeReport(formatShellRunning('apply_patch'));
+      try {
+        let result = applyPatch(body);
+        activeReport(formatShellRan('apply_patch', 0));
+        return result;
+      } catch (err) {
+        activeReport(formatShellRan('apply_patch', 1));
+        throw err;
+      }
+    },
+  };
 
   /* ---------- planning tool ---------- */
   if (opts.plan) {
@@ -641,8 +1168,8 @@ function tools() {
       handler: ({ plan }) => {
         // Interactive status line skips update_plan; non-interactive still prints the plan.
         if (!interactive) {
-          if (!plan.length) { console.log(`Plan updated: [Empty]`); return `Plan updated` }
-          console.log(
+          if (!plan.length) { emit(`Plan updated: [Empty]`); return `Plan updated` }
+          emit(
             `\nPlan updated:\n` +
               plan.map((x, i) => `- ${i + 1}. ${x.step} [${x.status}]`).join('\n')
           );
@@ -651,6 +1178,274 @@ function tools() {
       },
     };
   }
+
+
+  /* ---------- web tools (DuckDuckGo HTML) ---------- */
+  if (opts.web !== false) {
+    let webCache = new Map();
+    let WEB_CACHE_TTL = 10_000;
+
+    let cacheGet = url => {
+      let e = webCache.get(url);
+      if (!e) return null;
+      if (Date.now() > e.exp) { webCache.delete(url); return null }
+      e.exp = Date.now() + WEB_CACHE_TTL;
+      return e.body;
+    };
+    let cacheSet = (url, body) => {
+      webCache.set(url, { body, exp: Date.now() + WEB_CACHE_TTL });
+    };
+
+    let fetchText = async url => {
+      let hit = cacheGet(url);
+      if (hit != null) return hit;
+      let res = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; kitty-cli; +https://localhost)',
+          'Accept': 'text/html,application/xhtml+xml,text/plain,*/*',
+        },
+        redirect: 'follow',
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + url);
+      let body = await res.text();
+      cacheSet(url, body);
+      return body;
+    };
+
+    let htmlToLines = html => {
+      let s = String(html)
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/p>/gi, '\n')
+        .replace(/<\/div>/gi, '\n')
+        .replace(/<\/li>/gi, '\n')
+        .replace(/<\/tr>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/\r/g, '');
+      return s.split('\n').map(l => l.replace(/[ \t]+/g, ' ').trim());
+    };
+
+    t.web_search = {
+      description: 'Search the web via DuckDuckGo plain HTML. Returns titles, URLs, and snippets.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query' },
+          max_results: { type: 'number', description: 'Max results (default 8)' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      handler: async ({ query, max_results = 8 }) => {
+        activeReport('web_search: ' + String(query).slice(0, 40));
+        let q = encodeURIComponent(String(query));
+        let url = 'https://html.duckduckgo.com/html/?q=' + q;
+        let html = await fetchText(url);
+        let results = [];
+        let links = [];
+        let m;
+        let anyA = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        while ((m = anyA.exec(html)) !== null) {
+          let href = m[1];
+          let title = m[2].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+          try {
+            let u = new URL(href, 'https://html.duckduckgo.com');
+            let uddg = u.searchParams.get('uddg');
+            if (uddg) href = decodeURIComponent(uddg);
+          } catch {}
+          links.push({ title, url: href });
+          if (links.length >= (max_results || 8) * 3) break;
+        }
+        let snippets = [];
+        let sre = /class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|td|div)>/gi;
+        while ((m = sre.exec(html)) !== null) {
+          snippets.push(m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+        }
+        let limit = max_results || 8;
+        for (let i = 0; i < links.length && results.length < limit; i++) {
+          results.push({ title: links[i].title, url: links[i].url, snippet: snippets[i] || '' });
+        }
+        return results;
+      },
+    };
+
+    t.web_grep = {
+      description: 'Fetch a URL and return lines matching a pattern, with optional grep-like context (-A/-B/-C). Uses a 10s HTTP OK-only response cache (TTL reset on hit). Returns an array of strings (match + requested adjacent lines).',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'HTTP(S) URL to fetch' },
+          pattern: { type: 'string', description: 'JS regex pattern (no surrounding slashes)' },
+          flags: { type: 'string', description: 'Optional regex flags (default i)' },
+          A: { type: 'number', description: 'Lines of context after match (-A)' },
+          B: { type: 'number', description: 'Lines of context before match (-B)' },
+          C: { type: 'number', description: 'Lines of context before and after (-C); A/B override when set' },
+        },
+        required: ['url', 'pattern'],
+        additionalProperties: false,
+      },
+      handler: async ({ url, pattern, flags = 'i', A, B, C }) => {
+        activeReport('web_grep: ' + String(url).slice(0, 48));
+        if (!/^https?:\/\//i.test(url)) throw new Error('url must be http(s)');
+        let body = await fetchText(url);
+        let looksHtml = /<html|<HTML|<!DOCTYPE/i.test(body.slice(0, 4096));
+        let lines = looksHtml ? htmlToLines(body) : body.replace(/\r/g, '').split('\n');
+        let re;
+        try { re = new RegExp(pattern, flags == null ? 'i' : flags) }
+        catch (e) { throw new Error('Invalid pattern: ' + e.message) }
+        let before = B != null ? B : (C != null ? C : 0);
+        let after = A != null ? A : (C != null ? C : 0);
+        before = Math.max(0, Number(before) || 0);
+        after = Math.max(0, Number(after) || 0);
+        let out = [];
+        for (let i = 0; i < lines.length; i++) {
+          re.lastIndex = 0;
+          if (!re.test(lines[i])) continue;
+          re.lastIndex = 0;
+          let start = Math.max(0, i - before);
+          let end = Math.min(lines.length - 1, i + after);
+          out.push(lines.slice(start, end + 1).join('\n'));
+          if (out.length >= 200) break;
+        }
+        return out;
+      },
+    };
+  }
+
+
+  /* ---------- context window tools ---------- */
+  t.context_window_info = {
+    description: 'Return current context-window accounting: active window number (1-based), total windows, token usage, and max context size.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    handler: async () => {
+      let maxK = Number(kittyst.options.maxContextK) || DEFAULT_MAX_CONTEXT_K;
+      let tu = kittyst.tokenUsage || {};
+      let total = tu.total_tokens || 0;
+      let fill = contextFillTokens();
+      return {
+        window_num: activeWindowNum(),
+        windows: getWindows().length,
+        token_usage: {
+          input_tokens: tu.input_tokens || 0,
+          output_tokens: tu.output_tokens || 0,
+          total_tokens: total,
+        },
+        max_context_k: maxK,
+        max_context_tokens: maxK * 1000,
+        context_fill_tokens: fill,
+        fill_ratio: maxK > 0 ? fill / (maxK * 1000) : 0,
+      };
+    },
+  };
+
+  t.context_size = {
+    description:
+      'JSON size in bytes of a turn range inside a context window. ' +
+      'window_num is 1-based (1 = first window; omit or use the active number for the current window; negative: -1 = active, -2 = previous, …). ' +
+      'from_turn/to_turn are 0-based indices into that window\'s turn list and support Python-style negatives (e.g. -1 = last turn, -5 = fifth from end). ' +
+      'Omit from_turn/to_turn to measure the whole window.',
+    parameters: {
+      type: 'object',
+      properties: {
+        window_num: { type: 'number', description: '1-based window number; negative counts from end (-1 = active)' },
+        from_turn: { type: 'number', description: 'Start turn index (inclusive); negative from end' },
+        to_turn: { type: 'number', description: 'End turn index (inclusive); negative from end' },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ window_num, from_turn, to_turn } = {}) => {
+      let winNum = window_num == null ? activeWindowNum() : window_num;
+      let { num, turns } = getWindowByNum(winNum);
+      let len = turns.length;
+      let { start, end } = resolveTurnRange(len, from_turn, to_turn);
+      let slice = len ? turns.slice(start, end + 1) : [];
+      let bytes = jsonBytes(slice);
+      return {
+        window_num: num,
+        from_turn: len ? start : null,
+        to_turn: len ? end : null,
+        turn_count: slice.length,
+        bytes,
+      };
+    },
+  };
+
+  t.context_read = {
+    description:
+      'Read turns from a context window as JSON-serializable objects. ' +
+      'window_num is 1-based (negative: -1 = active, -2 = previous, …). ' +
+      'from_turn/to_turn are 0-based inclusive indices and support negatives (e.g. from_turn: -3, to_turn: -1 = last three turns). ' +
+      'Omit from_turn/to_turn for the entire window. Prefer context_size first for large ranges.',
+    parameters: {
+      type: 'object',
+      properties: {
+        window_num: { type: 'number', description: '1-based window number; negative counts from end' },
+        from_turn: { type: 'number', description: 'Start turn index (inclusive); negative from end' },
+        to_turn: { type: 'number', description: 'End turn index (inclusive); negative from end' },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ window_num, from_turn, to_turn } = {}) => {
+      let winNum = window_num == null ? activeWindowNum() : window_num;
+      let { num, turns } = getWindowByNum(winNum);
+      let len = turns.length;
+      let { start, end } = resolveTurnRange(len, from_turn, to_turn);
+      let slice = len ? turns.slice(start, end + 1) : [];
+      return {
+        window_num: num,
+        from_turn: len ? start : null,
+        to_turn: len ? end : null,
+        turn_count: slice.length,
+        bytes: jsonBytes(slice),
+        turns: slice,
+      };
+    },
+  };
+
+  t.context_grep = {
+    description:
+      'Search a JS RegExp pattern across all previous and current context windows. ' +
+      'Returns [{ window_num, turn }, ...] where turn is the 0-based index within that window. ' +
+      'Does not return turn bodies — use context_read to fetch matches.',
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'JS regex pattern (no surrounding slashes)' },
+        flags: { type: 'string', description: 'Optional regex flags (default i)' },
+        max_matches: { type: 'number', description: 'Max matches to return (default 50)' },
+      },
+      required: ['pattern'],
+      additionalProperties: false,
+    },
+    handler: async ({ pattern, flags = 'i', max_matches = 50 } = {}) => {
+      let re;
+      try { re = new RegExp(pattern, flags == null ? 'i' : flags); }
+      catch (e) { throw new Error(`Invalid pattern: ${e.message}`); }
+      let limit = Math.max(1, Math.min(500, Number(max_matches) || 50));
+      let out = [];
+      let windows = getWindows();
+      for (let wi = 0; wi < windows.length; wi++) {
+        let turns = windows[wi] || [];
+        for (let ti = 0; ti < turns.length; ti++) {
+          re.lastIndex = 0;
+          let text = turnSearchText(turns[ti]);
+          if (!text || !re.test(text)) continue;
+          out.push({ window_num: wi + 1, turn: ti });
+          if (out.length >= limit) {
+            return { matches: out, truncated: true };
+          }
+        }
+      }
+      return { matches: out, truncated: false };
+    },
+  };
 
   return t;
 }
@@ -845,6 +1640,8 @@ async function runTurn(text, ctrl) {
     }
   }
 
+  // Rollover only at a new user prompt (not mid tool-loop).
+  await onContextCheck({ phase: 'before_prompt' });
   kittyst.logs.push({ role: 'user', content: text });
   let ac = ctrl.startCompletion();
 
@@ -854,13 +1651,16 @@ async function runTurn(text, ctrl) {
     ctrl.showPrompt?.();
   }
 
-  // Pulsing crystal (Grok Build diamonds: ◆ ◈ ◇)
+  // Pulsing crystal (Grok Build diamonds: ◆ ◈ ◇) for the main status row.
   let crystalFrames = ['\u25C6', '\u25C8', '\u25C7', '\u25C8'];
+  // Grok Build dot spinner for subagent rows (contrasts with the crystal).
+  let dotFrames = ['\u22c5', ':', '\u2e2c', '\u2059', '\u22c5', ':', '\u2e2c', '\u2059'];
+  let ANIM_MS = 280;
   let thinkingStream = null;
   let thinkingTimer = null;
-  let thinkingFrame = 0;
-  let thinkingPhase = 'waiting'; // waiting → thinking → done
+  let thinkingPhase = 'waiting'; // waiting → thinking → responding → done
   let thinkingStartedAt = Date.now();
+  let animStartedAt = Date.now();
   let reportLabel = null;
   let reportAt = 0;
   let REPORT_TTL_MS = 3500;
@@ -873,6 +1673,8 @@ async function runTurn(text, ctrl) {
   let textEmitted = false;
   let uiStreamedText = false;
   let aborted = false;
+  // id -> { name, description, detail, done, failed }
+  let subagentRows = new Map();
   let formatThoughtDuration = ms => {
     let totalSec = Math.max(0, Math.round(ms / 1000));
     let m = Math.floor(totalSec / 60);
@@ -893,9 +1695,49 @@ async function runTurn(text, ctrl) {
     reportAt = Date.now();
     return true;
   };
+  /** Truncate to max chars, always ending with … when trimmed. */
+  let truncateEllipsis = (msg, max) => {
+    let t = String(msg ?? '').replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    if (t.length <= max) return t;
+    return t.slice(0, Math.max(0, max - 1)) + '\u2026';
+  };
+  /** One subagent row: `⋅ title… Running: …` — per-row status after the ellipsis. */
+  let formatSubagentLine = (row, dotGlyph) => {
+    let glyph = row.done ? (row.failed ? '\u2717' : '\u2713') : dotGlyph;
+    let prefix = `${glyph} `;
+    let budget = STATUS_MAX - prefix.length;
+    let rawTitle = row.description || row.name || 'subagent';
+    let detailRaw = (!row.done && row.detail) ? String(row.detail).replace(/\s+/g, ' ').trim() : '';
+    if (!detailRaw) {
+      return prefix + truncateEllipsis(rawTitle, budget);
+    }
+    // `title… status` — ellipsis is the delimiter; status never hits the crystal queue.
+    let statusBudget = Math.min(28, Math.max(8, Math.floor(budget * 0.45)));
+    let status = truncateEllipsis(detailRaw, statusBudget);
+    let titleBudget = budget - status.length - 1; // space before status
+    if (titleBudget < 5) {
+      titleBudget = 5;
+      status = truncateEllipsis(detailRaw, Math.max(0, budget - titleBudget - 1));
+    }
+    // Always end the title with … before the status (trim so … fits in titleBudget).
+    let titleCoreMax = Math.max(1, titleBudget - 1);
+    let core = String(rawTitle).replace(/\s+/g, ' ').trim();
+    if (core.length > titleCoreMax) core = core.slice(0, titleCoreMax);
+    let title = core + '\u2026';
+    return `${prefix}${title} ${status}`;
+  };
+  let clearSubagents = () => {
+    subagentRows.clear();
+  };
+  let animFrame = (frames) => {
+    let i = Math.floor((Date.now() - animStartedAt) / ANIM_MS);
+    return frames[((i % frames.length) + frames.length) % frames.length];
+  };
   let paintThinking = () => {
     if (!thinkingStream || !threads.resolve(thinkingStream)) return;
-    let frame = crystalFrames[thinkingFrame++ % crystalFrames.length];
+    let frame = animFrame(crystalFrames);
+    let dot = animFrame(dotFrames);
     // Advance the queue when the current flash has been up long enough.
     if (reportQueue.length && (!reportLabel || Date.now() - reportAt >= REPORT_HOLD_MS)) {
       takeNextReport();
@@ -908,12 +1750,25 @@ async function runTurn(text, ctrl) {
       // Hold the last tool flash until the whole batch resolves; only then TTL → Thinking.
       reportLabel = null;
     }
+    let pendingSubs = false;
+    for (let row of subagentRows.values()) {
+      if (!row.done) { pendingSubs = true; break; }
+    }
+    // Narration before spawn_agent sets responding; while background subs run, don't stick there.
     let label = reportLabel
-      || (thinkingPhase === 'waiting' ? 'Waiting for response...'
+      || (pendingSubs ? 'Awaiting subagents...'
+        : thinkingPhase === 'waiting' ? 'Waiting for response...'
         : thinkingPhase === 'responding' ? 'Responding...'
         : 'Thinking...');
-    threads.setText(thinkingStream, `${frame} ${label}`);
+    // Same Threads stream as the crystal: `\n` rows, no separator blank line.
+    let lines = [`${frame} ${appendContextStatus(label)}`];
+    for (let row of subagentRows.values()) {
+      lines.push(formatSubagentLine(row, dot));
+    }
+    threads.setText(thinkingStream, lines.join('\n'));
   };
+  paintThinkingGlobal = paintThinking;
+
   let markThinking = () => {
     if (thinkingPhase !== 'waiting') return;
     thinkingPhase = 'thinking';
@@ -921,6 +1776,10 @@ async function runTurn(text, ctrl) {
   };
   let markResponding = () => {
     if (thinkingPhase === 'responding' || thinkingPhase === 'done') return;
+    // Don't flash Responding over live subagent wait (preamble text + spawn in one turn).
+    for (let row of subagentRows.values()) {
+      if (!row.done) return;
+    }
     thinkingPhase = 'responding';
     paintThinking();
   };
@@ -940,7 +1799,7 @@ async function runTurn(text, ctrl) {
       paintThinking();
       return;
     }
-    if (opts.dbg && !opts.pipe) console.log(label);
+    if (opts.dbg && !opts.pipe) emit(label);
   };
   /** Wait until queued status flashes have been shown (before the next HTTP roundtrip). */
   let flushReports = async () => {
@@ -951,17 +1810,17 @@ async function runTurn(text, ctrl) {
       if (!thinkingStream || !threads.resolve(thinkingStream)) return;
     }
   };
-  activeReport = report;
+  turnReport = report;
   let startThinking = () => {
     if (!threads || thinkingStream) return;
     thinkingPhase = 'waiting';
     thinkingStartedAt = Date.now();
-    thinkingFrame = 0;
+    animStartedAt = Date.now();
     clearReport();
     // Sit below the response and above the REPL: [agent?, thinking, repl]
     thinkingStream = threads.open({ before: currentRepl });
     paintThinking();
-    thinkingTimer = setInterval(paintThinking, 280);
+    thinkingTimer = setInterval(paintThinking, ANIM_MS);
   };
   /** Drop the live status row without pinning "Thought for …". */
   let clearThinking = () => {
@@ -987,7 +1846,7 @@ async function runTurn(text, ctrl) {
     let resolved = threads.resolve(thinkingStream);
     if (resolved) {
       // Final status stays in scrollback under the reply, then the live row goes away.
-      let msg = `\u25C6 ${formatThoughtDuration(Date.now() - thinkingStartedAt)}`;
+      let msg = `\u25C6 ${appendContextStatus(formatThoughtDuration(Date.now() - thinkingStartedAt))}`;
       threads.setText(thinkingStream, msg);
       threads.commit(thinkingStream);
     } else {
@@ -1125,6 +1984,7 @@ async function runTurn(text, ctrl) {
       acceptDeltas = false;
       finishAgent();
       abortThinking();
+      clearSubagents();
       if (currentRepl) {
         try { currentRepl.end(); } catch { /* already ended */ }
         currentRepl = null;
@@ -1158,6 +2018,11 @@ async function runTurn(text, ctrl) {
         clearReport();
         paintThinking();
       },
+      // Side-thread completion probe: keep crystal on Thinking… (not Responding).
+      beforeAmbiguousProbe: () => {
+        acceptDeltas = false;
+        markThinking();
+      },
       metanull: opts.meta && (({ name, ...spec }) => {
         kittyst.metatools[name] = spec;
         opts.dbg && report(`META: ${name} defined`);
@@ -1183,57 +2048,133 @@ async function runTurn(text, ctrl) {
             }
             return;
           }
-          if (kind === 'done' && chunk && !opts.pipe) console.log(chunk);
+          if (kind === 'done' && chunk && !opts.pipe) emit(chunk);
         },
       },
 
       stream: opts.stream,
       narration: text => {
         finishAgent();
+        if (thinkingPhase === 'responding') {
+          thinkingPhase = 'thinking';
+          paintThinking();
+        }
         if (uiStreamedText && threads) return;
         process.stdout.write('\n\x1b[2m' + text + '\x1b[0m\n');
       },
+      subagentStart: ({ id, name, description }) => {
+        // Drop sticky Responding… from the spawn preamble; paint shows Awaiting subagents…
+        if (thinkingPhase === 'responding') thinkingPhase = 'thinking';
+        markThinking();
+        subagentRows.set(id, {
+          name,
+          description: description || name,
+          detail: '',
+          done: false,
+          failed: false,
+        });
+        paintThinking();
+        return {
+          update(msg) {
+            let row = subagentRows.get(id);
+            if (!row || row.done) return;
+            // Per-row status only — never enqueue on the main crystal report queue.
+            row.detail = String(msg ?? '').replace(/\s+/g, ' ').trim();
+            paintThinking();
+          },
+          done() {
+            let row = subagentRows.get(id);
+            if (!row) return;
+            row.done = true;
+            row.failed = false;
+            row.detail = '';
+            paintThinking();
+          },
+          fail() {
+            let row = subagentRows.get(id);
+            if (!row) return;
+            row.done = true;
+            row.failed = true;
+            row.detail = '';
+            paintThinking();
+          },
+        };
+      },
+      // Non-interactive fallback: one-shot dim line (interactive uses subagentStart rows).
       subagent: (description, name) => {
-        finishAgent();
-        let preview = description.slice(0, 60).replace(/\n/g, ' ');
+        if (interactive) return;
+        let preview = String(description || '').slice(0, 60).replace(/\n/g, ' ');
         process.stdout.write('\n\x1b[2m↳ ' + name + ': ' + preview + '…\x1b[0m\n');
-        report(`subagent: ${name}`);
       },
       subagents: opts.subagents,
       text: (kind, x) => {
         if (threads) {
+          if (!acceptDeltas && kind === 'delta') return;
+          // Deltas may be tool preambles — stay on Thinking until core signals final.
           if (kind === 'delta') {
-            if (!acceptDeltas) return;
-            markResponding();
+            markThinking();
             ensureAgent().write(x);
             textEmitted = true;
             uiStreamedText = true;
+          } else if (kind === 'preamble') {
+            if (thinkingPhase === 'responding') thinkingPhase = 'thinking';
+            finishAgent();
+            paintThinking();
+          } else if (kind === 'final') {
+            markResponding();
+            if (x && !uiStreamedText) {
+              let body = Array.isArray(x) ? x.join('') : String(x);
+              if (body) ensureAgent().write(body);
+            }
+            finishAgent();
           } else if (kind === 'done') {
             finishAgent();
           }
           return;
         }
-        if (kind !== 'delta') return;
-        !textEmitted && console.log();
-        output.write(x);
-        textEmitted = true;
+        if (kind === 'delta') {
+          !textEmitted && emit();
+          output.write(x);
+          textEmitted = true;
+        } else if (kind === 'final' && x && !textEmitted) {
+          let body = Array.isArray(x) ? x.join('') : String(x);
+          if (body) {
+            emit();
+            output.write(body);
+            textEmitted = true;
+          }
+        }
       },
       img: (_, x) => {
         finishAgent();
         if (interactive) report(`IMAGE GENERATED`);
         else {
-          console.log();
-          !opts.pipe ? console.log(`\n🤖 IMAGE GENERATED:`, x) : console.log(x);
+          emit();
+          emit(!opts.pipe ? `\n🤖 IMAGE GENERATED: ${x}` : x);
         }
       },
-      checkpoint: () => {
-        if (!fname) return;
-        let logs = kittyst.logs.filter(x => !x.instructions && !x.agentsmd);
-        writeFileSync(fname, JSON.stringify({ ...kittyst, logs }, null, 2));
+      checkpoint: () => { saveState(); },
+      tokenUsage: kittyst.tokenUsage || { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      onTokenUsage: (sessionTotals, delta) => {
+        noteTokenUsage(sessionTotals, delta);
+      },
+      onContextCheck: async ({ phase } = {}) => onContextCheck({ phase }),
+      // After context rollover, require tool calls on the next sample so the model must use context_*.
+      get call() {
+        if (kittyst.forceToolsOnce) return 'required';
+        return undefined;
       },
       dbg: opts.dbg,
       signal: ac.signal,
     };
+    // Consume one-shot tool requirement when a completion actually starts.
+    if (kittyst.forceToolsOnce) {
+      let prevBegin = completionOptions.beginIteration;
+      completionOptions.beginIteration = () => {
+        kittyst.forceToolsOnce = false;
+        return prevBegin?.();
+      };
+    }
 
     let runner = manager
       ? () => manager({
@@ -1253,31 +2194,38 @@ async function runTurn(text, ctrl) {
 
     finishAgent();
     if (!aborted) stopThinking();
-    if (opts.stream && !threads) console.log();
+    if (opts.stream && !threads) emit();
     else if (!opts.stream) {
       const last = kittyst.logs.at(-1);
       if (last?.role === 'assistant') {
         let msg = last.content .map(x => typeof x === 'string' ? x : (x.url && `Media URL: ${x.url}`) ?? (x.data && `JSON: ${JSON.stringify(x.data, null, 2)}`)) .join('\n\n');
-        !opts.pipe ? console.log(`\n🤖 ASSISTANT:`, msg) : console.log('\n' + msg);
+        emit(!opts.pipe ? `\n🤖 ASSISTANT: ${msg}` : '\n' + msg, { before: thinkingStream || currentRepl });
       }
     }
   } catch (err) {
     if (ac.signal.aborted || err?.name === 'AbortError' || String(err).includes('AbortError')) {
       aborted = true;
     } else {
-      console.error(err);
+      let text = err?.name === 'ProviderError'
+        ? `✖ ${err.message}` + (opts.dbg && err.stack ? `\n${err.stack}` : '')
+        : String(err?.stack || err);
+      finishAgent();
+      emit(threads ? text : `\n${text}`, { before: thinkingStream || currentRepl, stderr: true });
     }
   } finally {
     finishAgent();
-    activeReport = () => {};
+    turnReport = () => {};
     // Ctrl-C already cleaned the status / restored REPL; don't pin Thought-for again.
     if (aborted) {
       if (thinkingStream) {
         if (thinkingPhase === 'waiting') clearThinking();
         else abortThinking();
       }
+      clearSubagents();
     } else {
       stopThinking();
+      // Subagents are settled inside core before return; drop the live rows.
+      clearSubagents();
     }
     ctrl.endCompletion();
   }
@@ -1317,12 +2265,13 @@ process.on('SIGINT', () => {
 /* --------------------------------------------------
  * REPL loop
  * -------------------------------------------------- */
-!opts.pipe && (fname ? console.log('Now working on:', fname) : console.log(`Now working ephemeral.`));
-console.log();
+!opts.pipe && emit(fname ? `Now working on: ${fname}` : `Now working ephemeral.`);
+// Threads' separator already leaves a blank line after the pinned banner.
+if (!threads) emit();
 
 while (true) {
   // Blank spacer only when Threads is not managing the live overlay.
-  if (!threads && (!opts.pipe || kittyst.logs.some(x => x.role === 'user'))) console.log();
+  if (!threads && (!opts.pipe || kittyst.logs.some(x => x.role === 'user'))) emit();
   const text = await prompt.ask();
   if (text == null) break;
   if (!text) continue;
