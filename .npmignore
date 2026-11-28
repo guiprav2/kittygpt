@@ -1,3 +1,23 @@
 .env
 .netlify
 test-results
+
+# Part of kittygpt, not of the npm package: the kittygpt.netlify.app site, its relay functions, tests and notes
+webfoundry/
+netlify/
+netlify.toml
+_redirects
+index.html
+pages/
+components/
+controllers/
+media/
+public/
+AGENTS.md
+wf.*.json
+wf.config.js
+spec/
+test-pages/
+playwright.config.js
+node-test.js
+oot2.js
