@@ -136,15 +136,30 @@ async function createNodeBackend(debug = false) {
   return { EventEmitter, pc, attachSpeaker, stop };
 }
 
+// With apiKey, the browser mints the ephemeral session token from OpenAI itself, so the key never
+// passes through a relay endpoint. Throws an Error with .status on failure (401: bad key).
+export async function realtimeSession({ apiKey, model = voicechat.defaultModel, voice = voicechat.defaultVoice }) {
+  let res = await fetch(voicechat.sessionsEndpoint, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, voice }),
+  });
+  let json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(json?.error?.message || `OpenAI Realtime session request failed (${res.status})`), { status: res.status });
+  return json;
+}
+
 export async function voicechat({
   endpoint,
+  apiKey,
   model,
   voice,
   transcript,
   debug = false,
 } = {}) {
-  let url = `${endpoint || voicechat.defaultEndpoint}?model=${model || voicechat.defaultModel}&voice=${voice || voicechat.defaultVoice}`;
-  let session = await (await fetch(url)).json();
+  model ||= voicechat.defaultModel;
+  voice ||= voicechat.defaultVoice;
+  let session = apiKey ? await realtimeSession({ apiKey, model, voice }) : await (await fetch(`${endpoint || voicechat.defaultEndpoint}?model=${model}&voice=${voice}`)).json();
   let token = session.client_secret?.value || session.client_secret;
   if (!token) throw new Error('Invalid session token');
 
@@ -394,6 +409,7 @@ export async function voicechat({
 }
 
 voicechat.defaultEndpoint = '/voicechat';
+voicechat.sessionsEndpoint = 'https://api.openai.com/v1/realtime/sessions';
 voicechat.defaultModel = 'gpt-4o-realtime-preview';
 voicechat.defaultVoice = 'alloy';
 
